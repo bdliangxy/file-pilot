@@ -46,6 +46,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     Main["FilePilotPlugin"] -->|"Initialize graph service"| Graph["FileGraphService"]
+    Main -->|"Initialize graph storage"| Storage["FileGraphStorage"]
     Main -->|"Register relation editor"| Modal["FileGraphRelationModal"]
 
     Modal -->|"Query and edit connections"| Graph

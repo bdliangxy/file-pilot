@@ -1,4 +1,5 @@
-import { Plugin } from 'obsidian';
+import { FileSystemAdapter, Plugin } from 'obsidian';
+import { join } from 'node:path';
 import { shell } from 'electron';
 import { PluginStateService } from './data/plugin-state-service';
 import { logger } from './utils/logger';
@@ -36,6 +37,7 @@ import {
 import { PortalNoteService } from './core/portal-note-service';
 import { showPortalNoteFeedback } from './utils/portal-note-utils';
 import { FileGraphService } from './core/file-graph-service';
+import { FileGraphStorage } from './data/file-graph-storage';
 
 export default class FilePilotPlugin extends Plugin {
 	//the state service owns and persists all plugin data.
@@ -50,6 +52,7 @@ export default class FilePilotPlugin extends Plugin {
 	public readonly fileReferenceService = new FileReferenceService();
 	public portalNoteService!: PortalNoteService;
 	public fileGraphService!: FileGraphService;
+	public fileGraphStorage!: FileGraphStorage;
 
 	async onload(): Promise<void> {
 
@@ -99,6 +102,24 @@ export default class FilePilotPlugin extends Plugin {
 		this.fileGraphService = new FileGraphService(
 			this.app,
 			this.stateService,
+		);
+		const adapter = this.app.vault.adapter;
+
+		if (!(adapter instanceof FileSystemAdapter)) {
+			throw new Error(
+				'File Pilot requires a filesystem adapter',
+			);
+		}
+
+		const pluginDirectory = this.manifest.dir ??
+			`${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+
+		this.fileGraphStorage = new FileGraphStorage(
+			join(
+				adapter.getBasePath(),
+				pluginDirectory,
+				'graphs',
+			),
 		);
 		// Automatically update Portal Tree annotations when a File Summary changes.
 		this.register(

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,7 @@ import { NodeType, Tree } from '@lezer/common';
 import { makeFileRecord } from '../factories/file-record.mjs';
 import { makePluginData } from '../factories/plugin-data.mjs';
 import { TFile } from '../fakes/obsidian-watcher.mjs';
+import { FileSystemAdapter } from '../fakes/obsidian-plugin.mjs';
 
 const jiti = createJiti(import.meta.url, {
     alias: {
@@ -112,7 +113,13 @@ async function setup(t, { records = [], scannedFileNames = [] } = {}) {
     }
 
     const { app, notes, contents } = makeApp();
+    app.vault.adapter = new FileSystemAdapter(root);
+    app.vault.configDir = '.test-config';
     const plugin = new FilePilotPlugin(app);
+    plugin.manifest = {
+        id: 'file-pilot',
+        dir: `${app.vault.configDir}/plugins/file-pilot`,
+    };
     plugin.testStoredData = makePluginData({
         rootPath: root,
         hideShadowNotesFlag: false,
@@ -534,4 +541,18 @@ test('updates Portal Tree annotations from Shadow Note metadata events', async t
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(contents.get(notePath), original.replace('  # Initial', ''));
     assert.equal(updates, 2);
+});
+
+test('initializes graph storage in the plugin directory without changing plugin data', async t => {
+    const { plugin, root } = await setup(t);
+    const before = structuredClone(plugin.testStoredData);
+    const snapshot = { version: 1, nodes: [], relations: {} };
+
+    await plugin.fileGraphStorage.saveGraph('Empty', snapshot);
+
+    assert.deepEqual(await plugin.fileGraphStorage.loadGraph('Empty'), snapshot);
+    assert.deepEqual(plugin.testStoredData, before);
+
+    const graphPath = path.join(root, plugin.manifest.dir, 'graphs', 'Empty.json');
+    assert.deepEqual(JSON.parse(await readFile(graphPath, 'utf8')), snapshot);
 });

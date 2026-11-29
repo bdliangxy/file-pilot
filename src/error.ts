@@ -17,7 +17,9 @@ export type FilePilotErrorCode =
 	| 'FILE_GRAPH_FRONTMATTER_INVALID'
 	| 'FILE_GRAPH_SELF_LINK'
 	| 'FILE_GRAPH_NOTE_NOT_FOUND'
-	| 'FILE_GRAPH_INVALID_NOTE_TYPE';
+	| 'FILE_GRAPH_INVALID_NOTE_TYPE'
+	| 'FILE_GRAPH_NAME_INVALID'//Invalid graph filename
+	| 'FILE_GRAPH_SNAPSHOT_INVALID';//Invalid graph data format
 
 export class FilePilotError extends Error {
 	constructor(

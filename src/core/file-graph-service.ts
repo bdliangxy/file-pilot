@@ -12,6 +12,11 @@ import { FilePilotError } from '../error';
 import type { FileRecord } from './file-interface';
 import type { PortalTreeNode } from '../utils/portal-tree-utils';
 import { collectPortalTreeRelations } from '../utils/file-graph-utils';
+import {
+	GRAPH_SNAPSHOT_VERSION,
+	type GraphNodeIdentity,
+	type GraphSnapshot,
+} from '../data/file-graph-data';
 
 const GRAPH_LINKS_PROPERTY = 'file-pilot-links';
 
@@ -52,6 +57,178 @@ export class FileGraphService {
 		private readonly app: App,
 		private readonly stateService: PluginStateService,
 	) { }
+
+	/**
+	 * Capture the current File Pilot managed graph.
+	 * Only nodes participating in managed relationships are stored.
+	 */
+	async captureGraph(): Promise<GraphSnapshot> {
+		if (this.stateService.isClearingData) {
+			throw new FilePilotError('CLEAR_IN_PROGRESS');
+		}
+
+		// Key: The note's current path relative to the Vault.
+		// Value: The note's path and an optional fileId.
+		const identities = new Map<string, GraphNodeIdentity>();
+
+		// Temporarily stores notes with outgoing links and their original file-pilot-links.
+		const sourceLinks: {
+			note: TFile;
+			links: string[];
+		}[] = [];
+
+		// Read node identities and managed links from Markdown notes.
+		for (const note of this.app.vault.getMarkdownFiles()) {
+			const content = await this.app.vault.read(note);
+
+			if (this.stateService.isClearingData) {
+				throw new FilePilotError('CLEAR_IN_PROGRESS');
+			}
+
+			const info = getFrontMatterInfo(content);
+
+			let parsed: unknown = {};
+
+			if (info.exists) {
+				try {
+					parsed = parseYaml(info.frontmatter) ?? {};
+				} catch {
+					throw new FilePilotError(
+						'FILE_GRAPH_FRONTMATTER_INVALID',
+						`Invalid Frontmatter: ${note.path}`,
+					);
+				}
+			}
+
+			if (
+				typeof parsed !== 'object' ||
+				parsed === null ||
+				Array.isArray(parsed)
+			) {
+				throw new FilePilotError(
+					'FILE_GRAPH_FRONTMATTER_INVALID',
+					`Invalid Frontmatter: ${note.path}`,
+				);
+			}
+
+			const properties =
+				parsed as Record<string, unknown>;
+
+			const identity: GraphNodeIdentity = {
+				path: note.path,
+			};
+
+			const fileId = properties['file-id'];
+
+			if (
+				typeof fileId === 'string' &&
+				fileId.trim().length > 0
+			) {
+				identity.fileId = fileId;
+			}
+
+			identities.set(note.path, identity);
+
+			const raw = properties[GRAPH_LINKS_PROPERTY];
+
+			if (raw === undefined) {
+				continue;
+			}
+
+			if (
+				!Array.isArray(raw) ||
+				!raw.every(
+					(value: unknown): value is string =>
+						typeof value === 'string',
+				)
+			) {
+				throw new FilePilotError(
+					'FILE_GRAPH_FRONTMATTER_INVALID',
+					`Invalid graph links: ${note.path}`,
+				);
+			}
+
+			if (raw.length > 0) {
+				sourceLinks.push({
+					note,
+					links: raw,
+				});
+			}
+		}
+
+		// nodes: Stores the identities of nodes involved in graph relations.
+		// relations: Stores directed relationships between nodes.
+		// nodeIndices: Fast lookup of node indices by path.
+		const nodes: GraphNodeIdentity[] = [];
+		const relations: Record<number, number[]> = {};
+		const nodeIndices = new Map<string, number>();
+
+		// Assign an index when a node first participates in a relationship.
+		const getNodeIndex = (
+			identity: GraphNodeIdentity,
+		): number => {
+			const existing = nodeIndices.get(identity.path);
+
+			if (existing !== undefined) {
+				return existing;
+			}
+
+			const index = nodes.length;
+
+			nodes.push(identity);
+			nodeIndices.set(identity.path, index);
+
+			return index;
+		};
+
+		// Resolve managed wikilinks and build the adjacency list.
+		for (const { note, links } of sourceLinks) {
+			const source = identities.get(note.path);
+
+			if (source === undefined) {
+				continue;
+			}
+
+			const targets = new Map<string, GraphNodeIdentity>();
+
+			for (const link of links) {
+				const target = this.resolveManagedLink(
+					note,
+					link,
+				);
+
+				if (
+					target === null ||
+					target.path === note.path
+				) {
+					continue;
+				}
+
+				const identity = identities.get(target.path);
+
+				if (identity !== undefined) {
+					targets.set(identity.path, identity);
+				}
+			}
+
+			if (targets.size === 0) {
+				continue;
+			}
+
+			const sourceIndex = getNodeIndex(source);
+
+			relations[sourceIndex] = Array.from(
+				targets.values(),
+				getNodeIndex,
+			);
+		}
+
+		return {
+			version: GRAPH_SNAPSHOT_VERSION,
+			nodes,
+			relations,
+		};
+	}
 
 	/**
 	 * Get the native graph connections and identify their sources.

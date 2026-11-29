@@ -14,6 +14,16 @@ export { Component, TFile, TFolder } from './obsidian-watcher.mjs';
 
 export class App {}
 
+export class FileSystemAdapter {
+    constructor(basePath) {
+        this.basePath = basePath;
+    }
+
+    getBasePath() {
+        return this.basePath;
+    }
+}
+
 import { StateEffect, StateField } from '@codemirror/state';
 
 // A real StateField lets editor transaction tests exercise Live Preview mode.

@@ -80,6 +80,7 @@ function createFixture({
         vault: {
             getAbstractFileByPath: path => entries.get(path) ?? null,
             getFileByPath: path => entries.get(path) ?? null,
+            getMarkdownFiles: () => [...entries.values()].filter(file => file.extension === 'md'),
             read: async file => contents.get(file.path),
         },
         metadataCache: {
@@ -502,6 +503,126 @@ test('revalidates the latest managed property inside processFrontMatter', async 
     };
     await assert.rejects(f.service.setNodeConnection(source, target, true), {
         code: 'FILE_GRAPH_FRONTMATTER_INVALID',
+    });
+    assert.deepEqual(f.writes, []);
+});
+
+test('captures only managed Markdown relationships with both node identities', async () => {
+    const f = createFixture({
+        portalContent: [
+            '---',
+            'file-pilot-links:',
+            '  - "[[ShadowNotes/report]]"',
+            '  - "[[ShadowNotes/report|Report]]"',
+            '  - "[[Missing]]"',
+            '  - "[[image.png]]"',
+            '  - "[[Project]]"',
+            'other-links: ["[[Other]]"]',
+            '---',
+            '[[Isolated]]',
+        ].join('\n'),
+        extraFiles: {
+            'ShadowNotes/report.md': [
+                '---',
+                'file-id: "Ab7Xc9Km2LdQ"',
+                'file-pilot-links: ["[[Design#Overview]]"]',
+                '---',
+            ].join('\n'),
+            'Design.md': '# Design',
+            'Isolated.md': '# Isolated',
+            'Other.md': '',
+            'image.png': '',
+        },
+    });
+
+    const before = new Map(f.contents);
+    const snapshot = await f.service.captureGraph();
+
+    assert.deepEqual(snapshot, {
+        version: 1,
+        nodes: [
+            { path: 'Project.md' },
+            { path: 'ShadowNotes/report.md', fileId: 'Ab7Xc9Km2LdQ' },
+            { path: 'Design.md' },
+        ],
+        relations: { 0: [1], 1: [2] },
+    });
+    assert.deepEqual(f.contents, before);
+    assert.deepEqual(f.writes, []);
+});
+
+test('captures an empty graph when no managed relationship resolves', async () => {
+    const f = createFixture({
+        portalContent: '---\nfile-pilot-links: ["[[Missing]]"]\n---\n[[A]]',
+        extraFiles: { 'A.md': '---\nfile-id: "Ab7Xc9Km2LdQ"\n---\n' },
+    });
+    assert.deepEqual(await f.service.captureGraph(), {
+        version: 1, nodes: [], relations: {},
+    });
+});
+
+test('captures reciprocal links and preserves duplicate file IDs', async () => {
+    const f = createFixture({
+        extraFiles: {
+            'A.md': '---\nfile-id: "Ab7Xc9Km2LdQ"\nfile-pilot-links: ["[[B]]"]\n---\n',
+            'B.md': '---\nfile-id: "Ab7Xc9Km2LdQ"\nfile-pilot-links: ["[[A]]"]\n---\n',
+        },
+    });
+    assert.deepEqual(await f.service.captureGraph(), {
+        version: 1,
+        nodes: [
+            { path: 'A.md', fileId: 'Ab7Xc9Km2LdQ' },
+            { path: 'B.md', fileId: 'Ab7Xc9Km2LdQ' },
+        ],
+        relations: { 0: [1], 1: [0] },
+    });
+});
+
+test('captures the location graph including an empty folder', async () => {
+    const f = createFixture({
+        records: [makeFolder('empty', 'Empty')],
+    });
+    await f.service.syncLocationGraph(f.tree);
+    assert.deepEqual(await f.service.captureGraph(), {
+        version: 1,
+        nodes: [
+            { path: 'Project.md' },
+            { path: 'ShadowNotes/empty.md', fileId: 'empty' },
+        ],
+        relations: { 0: [1] },
+    });
+});
+
+test('rejects invalid frontmatter during graph capture without writing', async () => {
+    for (const content of [
+        '---\nvalue: [\n---\n',
+        '---\nhello\n---\n',
+        '---\nfile-pilot-links: invalid\n---\n',
+        '---\nfile-pilot-links: [42]\n---\n',
+    ]) {
+        const f = createFixture({ extraFiles: { 'A.md': content } });
+        await assert.rejects(f.service.captureGraph(), {
+            code: 'FILE_GRAPH_FRONTMATTER_INVALID',
+        });
+        assert.deepEqual(f.writes, []);
+    }
+});
+
+test('checks clearing state before and during graph capture', async () => {
+    const f = createFixture({ clearing: true });
+    await assert.rejects(f.service.captureGraph(), {
+        code: 'CLEAR_IN_PROGRESS',
+    });
+
+    f.stateService.isClearingData = false;
+    const read = f.app.vault.read;
+    f.app.vault.read = async file => {
+        const content = await read(file);
+        f.stateService.isClearingData = true;
+        return content;
+    };
+    await assert.rejects(f.service.captureGraph(), {
+        code: 'CLEAR_IN_PROGRESS',
     });
     assert.deepEqual(f.writes, []);
 });
