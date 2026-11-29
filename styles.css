@@ -895,3 +895,189 @@ body.file-pilot-hide-shadow-notes .workspace-leaf-content[data-type="file-explor
 	overflow-y: auto;
 	overflow-x: hidden;
 }
+
+.file-pilot-graph-host {
+	position: relative;
+}
+
+.file-pilot-graph-overlay {
+	position: absolute;
+	inset: 0;
+	z-index: var(--layer-status-bar, 10);
+
+	display: flex;
+	flex-direction: column-reverse;
+	justify-content: flex-start;
+	align-items: flex-start;
+	gap: 6px;
+
+	overflow: hidden;
+	pointer-events: none;
+}
+
+/* File graph status bar */
+.file-pilot-graph-status {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+
+	flex-shrink: 0;
+	max-width: 100%;
+	min-width: 0;
+	box-sizing: border-box;
+
+	padding: 3px 8px;
+
+	background: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	border-left: none;
+	border-bottom: none;
+	border-radius: 0 var(--radius-m) 0 0;
+
+	font-size: var(--font-ui-smaller);
+	pointer-events: auto;
+}
+
+.file-pilot-graph-status[hidden],
+.file-pilot-graph-menu[hidden],
+.file-pilot-graph-action-fields [hidden] {
+	display: none;
+}
+
+.file-pilot-graph-status button {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	height: auto;
+	padding: 2px 5px;
+	border: none;
+	border-radius: var(--radius-s);
+	background: transparent;
+	box-shadow: none;
+	font-size: inherit;
+	color: var(--text-muted);
+}
+
+.file-pilot-graph-status button:not(:disabled):hover {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+
+.file-pilot-graph-status button:disabled {
+	opacity: 0.45;
+	cursor: default;
+}
+
+.file-pilot-graph-selector {
+	max-width: 260px;
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+}
+
+.file-pilot-graph-selector::after {
+	content: "▴";
+	margin-left: 4px;
+	flex-shrink: 0;
+}
+
+.file-pilot-graph-toolbar-button svg {
+	width: 13px;
+	height: 13px;
+}
+
+/* File graph dropdown menu */
+
+.file-pilot-graph-menu {
+	box-sizing: border-box;
+
+	width: 200px;
+	min-width: min(150px, 100%);
+	max-width: 100%;
+	max-height: min(360px, 60%);
+
+	flex: 0 1 auto;
+	min-height: 0;
+
+	resize: horizontal;
+	overflow-y: auto;
+	overflow-x: hidden;
+
+	padding: 6px;
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	box-shadow: var(--shadow-s);
+
+	pointer-events: auto;
+}
+
+.file-pilot-graph-menu-heading,
+.file-pilot-graph-menu-empty {
+	padding: 6px 8px;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+
+.file-pilot-graph-menu-row {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	padding: 3px;
+	border-radius: var(--radius-s);
+}
+
+.file-pilot-graph-menu-row:hover {
+	background: var(--background-modifier-hover);
+}
+
+.file-pilot-graph-menu-row.is-active {
+	background: var(--background-modifier-active-hover);
+}
+
+.file-pilot-graph-menu-name,
+.file-pilot-graph-menu-action {
+	border: none;
+	box-shadow: none;
+	background: transparent;
+}
+
+.file-pilot-graph-menu-name {
+	flex: 1;
+	min-width: 0;
+	justify-content: flex-start;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+	color: var(--text-normal);
+}
+
+.file-pilot-graph-menu-action {
+	flex-shrink: 0;
+	padding: 5px;
+	color: var(--text-muted);
+}
+
+.file-pilot-graph-menu-action:hover {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+
+/* File graph action modal */
+
+.file-pilot-graph-action-fields {
+	min-width: 0;
+	padding: 0;
+	margin: 0;
+	border: none;
+}
+
+.file-pilot-graph-action-feedback {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	overflow-wrap: anywhere;
+}
+
+.file-pilot-graph-action-feedback.is-error {
+	color: var(--text-error);
+}

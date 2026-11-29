@@ -38,9 +38,10 @@ import { PortalNoteService } from './core/portal-note-service';
 import { showPortalNoteFeedback } from './utils/portal-note-utils';
 import { FileGraphService } from './core/file-graph-service';
 import { FileGraphStorage } from './data/file-graph-storage';
+import { FileGraphStatusBars } from './ui/file-graph-status-bar';
 
 export default class FilePilotPlugin extends Plugin {
-	//the state service owns and persists all plugin data.
+	// The state service owns plugin settings and FileRecord data.
 	public readonly stateService = new PluginStateService({
 		loadData: () => this.loadData(),
 		saveData: (data) => this.saveData(data),
@@ -53,6 +54,7 @@ export default class FilePilotPlugin extends Plugin {
 	public portalNoteService!: PortalNoteService;
 	public fileGraphService!: FileGraphService;
 	public fileGraphStorage!: FileGraphStorage;
+	private fileGraphStatusBars?: FileGraphStatusBars;
 
 	async onload(): Promise<void> {
 
@@ -121,6 +123,14 @@ export default class FilePilotPlugin extends Plugin {
 				'graphs',
 			),
 		);
+		this.fileGraphStatusBars = new FileGraphStatusBars(
+			this.app,
+			this.fileGraphService,
+			this.fileGraphStorage,
+			this.stateService,
+		);
+
+		this.addChild(this.fileGraphStatusBars);
 		// Automatically update Portal Tree annotations when a File Summary changes.
 		this.register(
 			this.shadowNoteWatcher.onFileSummaryChanged(
@@ -376,6 +386,13 @@ export default class FilePilotPlugin extends Plugin {
 			);
 		}
 
+		if (this.fileGraphStatusBars?.isOperationInProgress) {
+			throw new FilePilotError(
+				'FILE_GRAPH_OPERATION_IN_PROGRESS',
+				'Cannot clear data during a graph operation',
+			);
+		}
+
 		this.stateService.beginClearing();
 
 		try {
@@ -401,6 +418,8 @@ export default class FilePilotPlugin extends Plugin {
 			this.refreshViewProjectName();
 			this.refreshViewFileList();
 			this.applyShadowNotesVisibility();
+
+			this.fileGraphStatusBars?.refresh();
 		} finally {
 			this.stateService.endClearing();
 		}

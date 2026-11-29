@@ -97,7 +97,16 @@ export class PluginStateService {
 	async load(): Promise<void> {
 		const storedData = await this.dataAdapter.loadData();
 		if (isData(storedData)) {
-			this.data = structuredClone(storedData);
+			const data = structuredClone(storedData);
+
+			if (
+				typeof data.pluginData.activeGraphName !== 'string' ||
+				data.pluginData.activeGraphName.trim() === ''
+			) {
+				data.pluginData.activeGraphName = null;
+			}
+
+			this.data = data;
 			return;
 		}
 
@@ -112,6 +121,27 @@ export class PluginStateService {
 			this.getData().pluginData.fileRecords
 		);
 	}
+
+	getActiveGraphName(): string | null {
+		return this.getData().pluginData.activeGraphName;
+	}
+
+	async setActiveGraphName(name: string | null): Promise<void> {
+		return this.enqueueRegularMutation(async () => {
+			const currentData = this.getData();
+
+			if (currentData.pluginData.activeGraphName === name) {
+				return;
+			}
+
+			const nextData = structuredClone(currentData);
+
+			nextData.pluginData.activeGraphName = name;
+
+			await this.save(nextData);
+		});
+	}
+
 	getRootPath(): string {
 		return this.getData().settingData.fileScope.rootPath;
 	}

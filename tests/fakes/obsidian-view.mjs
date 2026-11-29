@@ -10,6 +10,10 @@ class FakeDocument {
     constructor() {
         this.activeElement = null;
         this.listeners = new Map();
+        this.defaultView = {
+            closed: false,
+            getComputedStyle: () => ({ position: 'static' }),
+        };
     }
 
     eventKey(type, options = false) {
@@ -162,6 +166,20 @@ export class FakeElement {
             const index = listeners.indexOf(callback);
             if (index >= 0) listeners.splice(index, 1);
         }, { once: true });
+    }
+
+    removeEventListener(event, callback) {
+        const listeners = this.listeners.get(event);
+        if (!listeners) return;
+        const index = listeners.indexOf(callback);
+        if (index >= 0) listeners.splice(index, 1);
+    }
+
+    contains(target) {
+        for (let node = target; node; node = node.parent) {
+            if (node === this) return true;
+        }
+        return false;
     }
 
     setAttribute(name, value) {
@@ -328,10 +346,15 @@ export class Setting {
         callback({
             setButtonText(text) { element.setText(text); return this; },
             setCta() { element.addClass('mod-cta'); return this; },
+            setDestructive() { element.addClass('mod-warning'); return this; },
             onClick(handler) { element.addEventListener('click', handler); return this; },
             setDisabled(disabled) { element.disabled = disabled; return this; },
         });
         return this;
+    }
+
+    addText(callback) {
+        return this.addSearch(callback);
     }
 
     addSearch(callback) {

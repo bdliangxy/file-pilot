@@ -144,3 +144,48 @@ test('rejects invalid graph relationships', () => {
         assert.equal(isGraphSnapshot({ ...snapshot, relations }), false);
     }
 });
+
+test('renames a snapshot without changing its content or other snapshots', async t => {
+    const { storage } = await createFixture(t);
+    await storage.saveGraph('Original', snapshot);
+    await storage.saveGraph('Other', { version: 1, nodes: [], relations: {} });
+
+    await storage.renameGraph('Original', 'Renamed');
+
+    assert.deepEqual(await storage.listGraphs(), ['Other', 'Renamed']);
+    assert.deepEqual(await storage.loadGraph('Renamed'), snapshot);
+    assert.deepEqual(await storage.loadGraph('Other'), { version: 1, nodes: [], relations: {} });
+    await assert.rejects(storage.loadGraph('Original'), { code: 'ENOENT' });
+});
+
+test('rejects case-insensitive name collisions without replacing snapshots', async t => {
+    const { storage } = await createFixture(t);
+    const empty = { version: 1, nodes: [], relations: {} };
+    await storage.saveGraph('Original', snapshot);
+    await storage.saveGraph('Existing', empty);
+
+    await assert.rejects(storage.assertGraphNameAvailable('existing'), { code: 'FILE_GRAPH_NAME_EXISTS' });
+    await assert.rejects(storage.renameGraph('Original', 'EXISTING'), { code: 'FILE_GRAPH_NAME_EXISTS' });
+    assert.deepEqual(await storage.loadGraph('Original'), snapshot);
+    assert.deepEqual(await storage.loadGraph('Existing'), empty);
+});
+
+test('allows renaming a snapshot by changing only its letter case', async t => {
+    const { storage } = await createFixture(t);
+    await storage.saveGraph('Project', snapshot);
+    await storage.renameGraph('Project', 'PROJECT');
+
+    assert.deepEqual(await storage.listGraphs(), ['PROJECT']);
+    assert.deepEqual(await storage.loadGraph('PROJECT'), snapshot);
+});
+
+test('validates both rename paths and rejects missing source files', async t => {
+    const { storage } = await createFixture(t);
+    await storage.saveGraph('Original', snapshot);
+    await assert.rejects(storage.renameGraph('../Outside', 'Valid'), { code: 'FILE_GRAPH_NAME_INVALID' });
+    await assert.rejects(storage.renameGraph('Original', 'CON'), { code: 'FILE_GRAPH_NAME_INVALID' });
+    await assert.rejects(storage.assertGraphNameAvailable('A/B'), { code: 'FILE_GRAPH_NAME_INVALID' });
+    await assert.rejects(storage.renameGraph('Missing', 'Valid'), { code: 'ENOENT' });
+    assert.deepEqual(await storage.listGraphs(), ['Original']);
+    assert.deepEqual(await storage.loadGraph('Original'), snapshot);
+});

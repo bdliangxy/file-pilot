@@ -1,5 +1,6 @@
 export type FilePilotErrorCode =
 	| 'SYNC_IN_PROGRESS'
+	| 'FILE_GRAPH_OPERATION_IN_PROGRESS'
 	| 'SCAN_ROOT_NOT_CONFIGURED'
 	| 'SCAN_ROOT_LOCKED'
 	| 'SCAN_ROOT_INVALID'
@@ -19,6 +20,7 @@ export type FilePilotErrorCode =
 	| 'FILE_GRAPH_NOTE_NOT_FOUND'
 	| 'FILE_GRAPH_INVALID_NOTE_TYPE'
 	| 'FILE_GRAPH_NAME_INVALID'//Invalid graph filename
+	| 'FILE_GRAPH_NAME_EXISTS'
 	| 'FILE_GRAPH_SNAPSHOT_INVALID';//Invalid graph data format
 
 export class FilePilotError extends Error {

@@ -152,4 +152,35 @@ export const en = {
 	graphSelectNote: 'Search reference nodes...',
 	graphOrdinaryLinkTooltip:
 		'The reference may be in the note body. Please edit it in the note manually.',
+	// Graph management
+	graphUnsaved: 'Unsaved graph',
+	graphCurrentGraph: 'Current graph: {name}',
+	graphSave: 'Save',
+	graphNew: 'New',
+	graphRename: 'Rename',
+	graphDelete: 'Delete',
+	graphCancel: 'Cancel',
+	graphName: 'Graph name',
+	graphSaveMode: 'Save mode',
+	graphOverwrite: 'Overwrite {name}',
+	graphSaveAs: 'Save as a new graph',
+	graphSavedGraphs: 'Saved graphs',
+	graphNoSavedGraphs: 'No saved graphs',
+	graphLoading: 'Loading graphs...',
+	graphProcessing: 'Processing...',
+	graphComingLater: 'Not available yet',
+	graphDeleteConfirm:
+		'Delete "{name}"? Current graph relations will not be affected.',
+	graphSaved: 'Graph "{name}" saved',
+	graphRenamed:
+		'Graph "{oldName}" renamed to "{newName}"',
+	graphDeleted: 'Graph "{name}" deleted',
+	graphMissing: 'Graph "{name}" does not exist',
+	graphNameInvalid: 'Invalid graph name',
+	graphNameExists: 'A graph with this name already exists',
+	graphOperationFailed: 'Graph operation failed: {error}',
+	graphStateUpdateFailed:
+		'{message}, but failed to update the active graph name.',
+	graphActionAlreadyOpen:
+		'Another graph operation is already open or running.',
 } as const;

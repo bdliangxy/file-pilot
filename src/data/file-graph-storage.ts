@@ -128,6 +128,27 @@ export class FileGraphStorage {
 		}
 	}
 
+	async assertGraphNameAvailable(
+		name: string,
+		excludedName?: string,
+	): Promise<void> {
+		this.getGraphPath(name);
+
+		const names = await this.listGraphs();
+
+		const exists = names.some(existingName =>
+			existingName !== excludedName &&
+			existingName.toLowerCase() === name.toLowerCase(),
+		);
+
+		if (exists) {
+			throw new FilePilotError(
+				'FILE_GRAPH_NAME_EXISTS',
+				`Graph already exists: ${name}`,
+			);
+		}
+	}
+
 	async deleteGraph(
 		name: string,
 	): Promise<boolean> {
@@ -145,6 +166,21 @@ export class FileGraphStorage {
 		}
 	}
 
+	async renameGraph(
+		oldName: string,
+		newName: string,
+	): Promise<void> {
+		const oldPath = this.getGraphPath(oldName);
+		const newPath = this.getGraphPath(newName);
+
+		await this.assertGraphNameAvailable(
+			newName,
+			oldName,
+		);
+
+		await rename(oldPath, newPath);
+	}
+
 	private getGraphPath(name: string): string {
 		if (!this.isValidGraphName(name)) {
 			throw new FilePilotError(
@@ -159,7 +195,7 @@ export class FileGraphStorage {
 		);
 	}
 
-	private isValidGraphName(name: string): boolean {
+	isValidGraphName(name: string): boolean {
 		const hasControlCharacters = Array.from(name).some(
 			char => {
 				const code = char.charCodeAt(0);

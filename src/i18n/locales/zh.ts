@@ -150,4 +150,35 @@ export const zh = {
 	graphSelectNote: '搜索引用节点...',
 	graphOrdinaryLinkTooltip:
 		'该文件或笔记的引用可能在正文中，请在笔记内处理。',
+	// Graph management
+	graphUnsaved: '未保存图谱',
+	graphCurrentGraph: '当前图谱：{name}',
+	graphSave: '保存',
+	graphNew: '新建',
+	graphRename: '重命名',
+	graphDelete: '删除',
+	graphCancel: '取消',
+	graphName: '图谱名称',
+	graphSaveMode: '保存方式',
+	graphOverwrite: '覆盖「{name}」',
+	graphSaveAs: '另存为新图谱',
+	graphSavedGraphs: '已保存的图谱',
+	graphNoSavedGraphs: '暂无已保存的图谱',
+	graphLoading: '正在读取图谱列表...',
+	graphProcessing: '正在处理...',
+	graphComingLater: '暂未实现',
+	graphDeleteConfirm:
+		'确定删除「{name}」吗？当前图谱关系不会受到影响。',
+	graphSaved: '图谱「{name}」已保存',
+	graphRenamed:
+		'图谱「{oldName}」已重命名为「{newName}」',
+	graphDeleted: '图谱「{name}」已删除',
+	graphMissing: '图谱「{name}」不存在',
+	graphNameInvalid: '图谱名称不合法',
+	graphNameExists: '已存在同名图谱',
+	graphOperationFailed: '图谱操作失败：{error}',
+	graphStateUpdateFailed:
+		'{message}，但当前图谱名称更新失败。',
+	graphActionAlreadyOpen:
+		'已有图谱操作窗口打开或正在执行。',
 } satisfies Record<keyof typeof en, string>;

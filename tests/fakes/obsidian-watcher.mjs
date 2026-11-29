@@ -1,16 +1,36 @@
-// Minimal Obsidian event and component primitives for watcher unit tests.
+// Minimal Obsidian event and component primitives for lifecycle tests.
 export class Component {
     constructor() {
         this.eventRefs = [];
+        this.children = [];
+        this.domCleanups = [];
     }
     registerEvent(ref) {
         this.eventRefs.push(ref);
     }
-    unload() {
-        for (const ref of this.eventRefs) {
-            ref.off();
+    registerDomEvent(target, type, callback, options) {
+        target.addEventListener(type, callback, options);
+        this.domCleanups.push(() => target.removeEventListener(type, callback, options));
+    }
+    addChild(child) {
+        this.children.push(child);
+        child.onload?.();
+        return child;
+    }
+    removeChild(child) {
+        const index = this.children.indexOf(child);
+        if (index >= 0) {
+            this.children.splice(index, 1);
+            child.unload();
         }
+        return child;
+    }
+    unload() {
+        for (const child of [...this.children]) this.removeChild(child);
+        for (const ref of this.eventRefs) ref.off();
+        for (const cleanup of this.domCleanups) cleanup();
         this.eventRefs = [];
+        this.domCleanups = [];
         this.onunload?.();
     }
 }

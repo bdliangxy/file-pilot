@@ -11,6 +11,7 @@ import { makeFileRecord } from '../factories/file-record.mjs';
 import { makePluginData } from '../factories/plugin-data.mjs';
 import { TFile } from '../fakes/obsidian-watcher.mjs';
 import { FileSystemAdapter } from '../fakes/obsidian-plugin.mjs';
+import { FakeElement } from '../fakes/obsidian-view.mjs';
 
 const jiti = createJiti(import.meta.url, {
     alias: {
@@ -77,6 +78,8 @@ function makeApp() {
         metadataCache: makeEmitter(),
         workspace: Object.assign(makeEmitter(), {
             getLeavesOfType: () => [],
+            iterateAllLeaves() {},
+            onLayoutReady(callback) { callback(); },
         }),
         fileManager: {
             async trashFile(file) {
@@ -134,7 +137,9 @@ async function setup(t, { records = [], scannedFileNames = [] } = {}) {
     }
 
     await plugin.onload();
-    t.after(() => plugin.shadowNoteWatcher.unload());
+    t.after(() => {
+        for (const child of [...plugin.children].reverse()) child.unload();
+    });
 
     return { plugin, app, notes, root, contents };
 }
@@ -555,4 +560,37 @@ test('initializes graph storage in the plugin directory without changing plugin 
 
     const graphPath = path.join(root, plugin.manifest.dir, 'graphs', 'Empty.json');
     assert.deepEqual(JSON.parse(await readFile(graphPath, 'utf8')), snapshot);
+});
+
+test('clearUserData rejects an open graph action and succeeds after it closes', async t => {
+    const record = makeFileRecord(ID_A);
+    const { plugin, app } = await setup(t, { records: [record] });
+    const container = new FakeElement();
+    const leaf = {
+        view: { containerEl: container },
+        getViewState: () => ({ type: 'graph' }),
+    };
+    app.workspace.iterateAllLeaves = callback => callback(leaf);
+    app.workspace.emit('layout-change');
+    await new Promise(resolve => setImmediate(resolve));
+
+    const toolbar = container.querySelector('.file-pilot-graph-status');
+    assert.ok(toolbar);
+    const save = toolbar.children.find(child =>
+        child.children.some(span => span.icon === 'save'),
+    );
+    assert.ok(save);
+    save.click();
+    assert.equal(app.openModals.size, 1);
+
+    await assert.rejects(plugin.clearUserData(), {
+        code: 'FILE_GRAPH_OPERATION_IN_PROGRESS',
+    });
+    assert.equal(plugin.stateService.isClearingData, false);
+    assert.deepEqual(plugin.stateService.getFileRecords(), [record]);
+
+    [...app.openModals][0].close();
+    await plugin.clearUserData();
+    assert.deepEqual(plugin.stateService.getFileRecords(), []);
+    assert.equal(plugin.stateService.isClearingData, false);
 });

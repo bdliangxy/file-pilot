@@ -8,6 +8,7 @@ The following views show direct component dependencies within the same plugin.
 flowchart TD
     View["FilePilotView"] -->|"Display data"| Main["FilePilotPlugin"]
     Settings["FilePilotSettingTab"] -->|"Save settings"| State["PluginStateService"]
+    Settings -->|"Clear plugin data"| Main
     Settings -->|"Edit rules"| IgnoreSection["IgnoreRulesSettingSection"]
     IgnoreSection -->|"Read rules"| State
 
@@ -47,11 +48,20 @@ flowchart TD
 flowchart TD
     Main["FilePilotPlugin"] -->|"Initialize graph service"| Graph["FileGraphService"]
     Main -->|"Initialize graph storage"| Storage["FileGraphStorage"]
-    Main -->|"Register relation editor"| Modal["FileGraphRelationModal"]
+    Main -->|"Register relation editor"| GraphMenu["ObsidianUI"]
+    GraphMenu -->|"Open relation editor"| Modal["FileGraphRelationModal"]
+    Main -->|"Manage and refresh graph toolbars; check operation state"| Bars["FileGraphStatusBars"]
+    Bars -->|"Create and manage per-view toolbars"| Bar["FileGraphStatusBar"]
+    Bar -->|"Open snapshot action dialogs"| ActionModal["FileGraphActionModal"]
+    Bar -->|"Capture managed graph"| Graph
+    Bar -->|"List, save, rename and delete snapshots"| Storage
+    Bar -->|"Read and update active graph name"| State["PluginStateService"]
+    Graph -->|"Build snapshots"| GraphData["FileGraphData"]
+    Storage -->|"Validate snapshots"| GraphData
 
     Modal -->|"Query and edit connections"| Graph
     Modal -->|"Read File Summary"| Shadow["ShadowNoteService"]
-    Modal -->|"Identify managed folders"| State["PluginStateService"]
+    Modal -->|"Identify managed folders"| State
     Modal -->|"Show graph feedback and enable dragging"| GraphUtils["FileGraphUtils"]
 
     View["FilePilotView"] -->|"Build shared tree and update Portal Note"| Portal["PortalNoteService"]

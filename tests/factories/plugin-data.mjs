@@ -7,6 +7,7 @@ export function makePluginData({
 	previousProjectName = null,
 	fileRecords = [], 
 	version = 1,
+	activeGraphName = null,
 } = {}) {
 	return {
 		settingData: {
@@ -22,6 +23,7 @@ export function makePluginData({
 		pluginData: {
 			version,
 			fileRecords: structuredClone(fileRecords),
+			activeGraphName,
 		},
 	};
 }

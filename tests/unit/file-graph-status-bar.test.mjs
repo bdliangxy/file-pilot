@@ -1,0 +1,366 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { createJiti } from 'jiti';
+import { FakeElement } from '../fakes/obsidian-view.mjs';
+import { Notice } from '../fakes/obsidian-plugin.mjs';
+import { makePluginData } from '../factories/plugin-data.mjs';
+import { createFakeDataAdapter } from '../fakes/index.mjs';
+
+const jiti = createJiti(import.meta.url, {
+    alias: {
+        obsidian: fileURLToPath(new URL('../fakes/obsidian-plugin.mjs', import.meta.url)),
+    },
+});
+const { FileGraphStatusBars } = await jiti.import('../../src/ui/file-graph-status-bar.ts');
+const { FileGraphStorage } = await jiti.import('../../src/data/file-graph-storage.ts');
+const { PluginStateService } = await jiti.import('../../src/data/plugin-state-service.ts');
+const { en } = await jiti.import('../../src/i18n/locales/en.ts');
+
+const snapshot = {
+    version: 1,
+    nodes: [{ path: 'A.md' }, { path: 'B.md' }],
+    relations: { 0: [1] },
+};
+
+function graphLeaf(type = 'graph') {
+    return {
+        view: { containerEl: new FakeElement() },
+        getViewState: () => ({ type }),
+    };
+}
+
+function descendants(element, predicate) {
+    return element.children.flatMap(child => [
+        ...(predicate(child) ? [child] : []),
+        ...descendants(child, predicate),
+    ]);
+}
+
+function byClass(element, cls) {
+    const result = element.querySelector('.' + cls);
+    assert.ok(result, 'Missing element: ' + cls);
+    return result;
+}
+
+function button(element, text) {
+    const result = descendants(element, child =>
+        child.tag === 'button' && (child.text === text ||
+            child.children.some(span => span.text === text)),
+    )[0];
+    assert.ok(result, 'Missing button: ' + text);
+    return result;
+}
+
+function inputName(modal, name) {
+    const input = descendants(modal.contentEl, child => child.tag === 'input')[0];
+    assert.ok(input);
+    input.value = name;
+    input.dispatch('input');
+}
+
+function selector(leaf) {
+    return byClass(leaf.view.containerEl, 'file-pilot-graph-selector');
+}
+
+function menu(leaf) {
+    return byClass(leaf.view.containerEl, 'file-pilot-graph-menu');
+}
+
+async function until(predicate, message = 'Asynchronous operation did not complete') {
+    const deadline = Date.now() + 3000;
+    while (!predicate()) {
+        assert.ok(Date.now() < deadline, message);
+        await nextTurn();
+    }
+}
+
+async function setup(t, { names = [], activeName = null } = {}) {
+    const directory = await mkdtemp(join(tmpdir(), 'file-pilot-graph-ui-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const storage = new FileGraphStorage(directory);
+    for (const name of names) await storage.saveGraph(name, snapshot);
+
+    const state = new PluginStateService(createFakeDataAdapter(
+        makePluginData({ activeGraphName: activeName }),
+    ));
+    await state.load();
+
+    const leaves = [graphLeaf(), graphLeaf(), graphLeaf('localgraph')];
+    const listeners = new Map();
+    const workspace = {
+        on(event, callback) {
+            const callbacks = listeners.get(event) ?? new Set();
+            callbacks.add(callback);
+            listeners.set(event, callbacks);
+            return { off: () => callbacks.delete(callback) };
+        },
+        emit(event, ...args) {
+            for (const callback of listeners.get(event) ?? []) callback(...args);
+        },
+        onLayoutReady(callback) { callback(); },
+        iterateAllLeaves(callback) { leaves.forEach(callback); },
+    };
+    const app = { workspace, openModals: new Set() };
+    const graphService = {
+        captures: 0,
+        async captureGraph() {
+            this.captures++;
+            return structuredClone(snapshot);
+        },
+    };
+    const bars = new FileGraphStatusBars(app, graphService, storage, state);
+    bars.onload();
+    t.after(() => bars.unload());
+    Notice.messages.length = 0;
+    await until(() => leaves.slice(0, 2).every(leaf =>
+        leaf.view.containerEl.querySelector('.file-pilot-graph-selector'),
+    ));
+    if (activeName !== null) {
+        await until(() => leaves.slice(0, 2).every(leaf =>
+            selector(leaf).text === 'Current graph: ' + activeName,
+        ));
+    }
+    return { bars, storage, state, leaves, workspace, app, graphService };
+}
+
+async function openMenu(leaf) {
+    selector(leaf).click();
+    await until(() => menu(leaf).text !== en.graphLoading ||
+        menu(leaf).children.length > 0);
+    return menu(leaf);
+}
+
+async function menuAction(leaf, name, label) {
+    const list = await openMenu(leaf);
+    const row = descendants(list, element =>
+        element.classes.has('file-pilot-graph-menu-row'),
+    ).find(element => {
+        const text = byClass(element, 'file-pilot-graph-menu-name').text;
+        return text === name || text === '\u2713 ' + name;
+    });
+    assert.ok(row, 'Missing graph row: ' + name);
+    const action = descendants(row, element => element.attributes['aria-label'] === label)[0];
+    assert.ok(action);
+    action.click();
+}
+
+function currentModal(app) {
+    assert.equal(app.openModals.size, 1);
+    return [...app.openModals][0];
+}
+
+test('mounts per-view toolbars, ignores local graphs, and removes closed views', async t => {
+    const { bars, leaves, workspace } = await setup(t);
+    const [first, second, local] = leaves;
+    const firstRoot = first.view.containerEl;
+    const secondRoot = second.view.containerEl;
+    const firstDoc = firstRoot.ownerDocument;
+    const firstOverlay = byClass(firstRoot, 'file-pilot-graph-overlay');
+
+    assert.ok(byClass(secondRoot, 'file-pilot-graph-overlay'));
+    assert.equal(local.view.containerEl.querySelector('.file-pilot-graph-overlay'), null);
+    workspace.emit('layout-change');
+    await nextTurn();
+    assert.equal(byClass(firstRoot, 'file-pilot-graph-overlay'), firstOverlay);
+
+    leaves.splice(0, 1);
+    workspace.emit('layout-change');
+    await nextTurn();
+    assert.equal(firstRoot.querySelector('.file-pilot-graph-overlay'), null);
+    assert.equal(firstRoot.classes.has('file-pilot-graph-host'), false);
+    assert.equal(firstDoc.listenerCount('pointerdown'), 0);
+    assert.equal(firstDoc.listenerCount('keydown'), 0);
+    assert.ok(byClass(secondRoot, 'file-pilot-graph-overlay'));
+    bars.unload();
+    assert.equal(secondRoot.querySelector('.file-pilot-graph-overlay'), null);
+});
+
+test('recreates a moved toolbar in its new document and removes closed-window toolbars', async t => {
+    const { leaves, workspace } = await setup(t);
+    const [first, second] = leaves;
+    const root = first.view.containerEl;
+    const oldDoc = root.ownerDocument;
+    const oldOverlay = byClass(root, 'file-pilot-graph-overlay');
+    const newDoc = new FakeElement().ownerDocument;
+
+    root.ownerDocument = newDoc;
+    workspace.emit('window-open', {}, newDoc.defaultView);
+    workspace.emit('layout-change');
+    await nextTurn();
+
+    const newOverlay = byClass(root, 'file-pilot-graph-overlay');
+    assert.notEqual(newOverlay, oldOverlay);
+    assert.equal(newOverlay.ownerDocument, newDoc);
+    assert.equal(oldDoc.listenerCount('pointerdown'), 0);
+    assert.equal(newDoc.listenerCount('pointerdown'), 1);
+
+    workspace.emit('window-close', {}, newDoc.defaultView);
+    await nextTurn();
+    assert.equal(root.querySelector('.file-pilot-graph-overlay'), null);
+    assert.equal(newDoc.listenerCount('pointerdown'), 0);
+    assert.ok(byClass(second.view.containerEl, 'file-pilot-graph-overlay'));
+});
+
+test('shows only the empty message before any snapshots are saved', async t => {
+    const { leaves } = await setup(t);
+    const list = await openMenu(leaves[0]);
+    assert.equal(byClass(list, 'file-pilot-graph-menu-empty').text, en.graphNoSavedGraphs);
+    assert.equal(list.querySelector('.file-pilot-graph-menu-heading'), null);
+    assert.equal(selector(leaves[0]).text, en.graphUnsaved);
+});
+
+test('saves, overwrites and saves as while refreshing both graph toolbars', async t => {
+    const { leaves, app, bars, storage, state, graphService } = await setup(t);
+    const [first, second] = leaves;
+    button(first.view.containerEl, en.graphSave).click();
+    let modal = currentModal(app);
+    const mode = descendants(modal.contentEl, el => el.tag === 'select')[0];
+    assert.equal(mode.options.has('overwrite'), false);
+    inputName(modal, 'Graph A');
+    button(modal.contentEl, en.graphSave).click();
+    await until(() => !bars.isOperationInProgress);
+    await until(() => selector(second).text === 'Current graph: Graph A');
+    assert.equal(state.getActiveGraphName(), 'Graph A');
+    assert.deepEqual(await storage.loadGraph('Graph A'), snapshot);
+
+    button(second.view.containerEl, en.graphSave).click();
+    modal = currentModal(app);
+    assert.equal(descendants(modal.contentEl, el => el.tag === 'select')[0].value, 'overwrite');
+    button(modal.contentEl, en.graphSave).click();
+    await until(() => !bars.isOperationInProgress);
+    assert.equal(graphService.captures, 2);
+    assert.deepEqual(await storage.listGraphs(), ['Graph A']);
+
+    button(first.view.containerEl, en.graphSave).click();
+    modal = currentModal(app);
+    const select = descendants(modal.contentEl, el => el.tag === 'select')[0];
+    select.value = 'new';
+    select.dispatch('change');
+    inputName(modal, 'Graph B');
+    button(modal.contentEl, en.graphSave).click();
+    await until(() => !bars.isOperationInProgress);
+    await until(() => leaves.slice(0, 2).every(leaf => selector(leaf).text === 'Current graph: Graph B'));
+    assert.deepEqual(await storage.listGraphs(), ['Graph A', 'Graph B']);
+    assert.deepEqual(await storage.loadGraph('Graph A'), snapshot);
+    assert.equal(state.getActiveGraphName(), 'Graph B');
+});
+
+test('renames and deletes current or inactive snapshots without capturing graph relations', async t => {
+    const { leaves, app, bars, storage, state, graphService } = await setup(t, {
+        names: ['Active', 'Other'], activeName: 'Active',
+    });
+    const [first, second] = leaves;
+    await menuAction(first, 'Other', en.graphRename);
+    let modal = currentModal(app);
+    inputName(modal, 'Renamed other');
+    button(modal.contentEl, en.graphRename).click();
+    await until(() => !bars.isOperationInProgress);
+    assert.equal(state.getActiveGraphName(), 'Active');
+
+    await menuAction(second, 'Active', en.graphRename);
+    modal = currentModal(app);
+    inputName(modal, 'Current');
+    button(modal.contentEl, en.graphRename).click();
+    await until(() => !bars.isOperationInProgress);
+    await until(() => selector(first).text === 'Current graph: Current');
+    assert.deepEqual(await storage.loadGraph('Current'), snapshot);
+
+    await menuAction(first, 'Renamed other', en.graphDelete);
+    modal = currentModal(app);
+    button(modal.contentEl, en.graphDelete).click();
+    await until(() => !bars.isOperationInProgress);
+    assert.equal(state.getActiveGraphName(), 'Current');
+
+    await menuAction(second, 'Current', en.graphDelete);
+    modal = currentModal(app);
+    button(modal.contentEl, en.graphDelete).click();
+    await until(() => !bars.isOperationInProgress);
+    await until(() => leaves.slice(0, 2).every(leaf => selector(leaf).text === en.graphUnsaved));
+    assert.equal(state.getActiveGraphName(), null);
+    assert.deepEqual(await storage.listGraphs(), []);
+    assert.equal(graphService.captures, 0);
+});
+
+test('blocks simultaneous dialogs and duplicate submissions, including while a view closes', async t => {
+    const { bars, leaves, app, workspace, graphService } = await setup(t);
+    const [first, second] = leaves;
+    let finishCapture;
+    graphService.captureGraph = () => {
+        graphService.captures++;
+        return new Promise(resolve => { finishCapture = resolve; });
+    };
+    button(first.view.containerEl, en.graphSave).click();
+    const modal = currentModal(app);
+    button(second.view.containerEl, en.graphSave).click();
+    assert.equal(currentModal(app), modal);
+    assert.equal(Notice.messages.at(-1), en.graphActionAlreadyOpen);
+    inputName(modal, 'Pending');
+    const save = button(modal.contentEl, en.graphSave);
+    save.click();
+    save.click();
+    await until(() => typeof finishCapture === 'function');
+    assert.equal(graphService.captures, 1);
+    modal.close();
+    assert.equal(modal.isOpen, true);
+
+    leaves.shift();
+    workspace.emit('layout-change');
+    await nextTurn();
+    assert.equal(modal.isOpen, false);
+    assert.equal(bars.isOperationInProgress, true);
+    button(second.view.containerEl, en.graphSave).click();
+    assert.equal(app.openModals.size, 0);
+    finishCapture(snapshot);
+    await until(() => !bars.isOperationInProgress);
+    await until(() => selector(second).text === 'Current graph: Pending');
+    button(second.view.containerEl, en.graphSave).click();
+    assert.ok(currentModal(app));
+    currentModal(app).close();
+    assert.equal(bars.isOperationInProgress, false);
+});
+
+test('rejects graph action dialogs during data clearing', async t => {
+    const { bars, leaves, app, state } = await setup(t, {
+        names: ['Active'], activeName: 'Active',
+    });
+    state.beginClearing();
+    try {
+        button(leaves[0].view.containerEl, en.graphSave).click();
+        assert.equal(app.openModals.size, 0);
+        assert.equal(Notice.messages.at(-1), en.clearInProgress);
+        await menuAction(leaves[1], 'Active', en.graphDelete);
+        assert.equal(app.openModals.size, 0);
+        assert.equal(bars.isOperationInProgress, false);
+    } finally {
+        state.endClearing();
+    }
+    button(leaves[0].view.containerEl, en.graphSave).click();
+    assert.ok(currentModal(app));
+});
+
+test('shows errors in the action row and permits retry after a rejected name', async t => {
+    const { bars, leaves, app, storage, graphService } = await setup(t, {
+        names: ['Existing'],
+    });
+    button(leaves[0].view.containerEl, en.graphSave).click();
+    const modal = currentModal(app);
+    inputName(modal, 'existing');
+    const save = button(modal.contentEl, en.graphSave);
+    const feedback = byClass(modal.contentEl, 'file-pilot-graph-action-feedback');
+    save.click();
+    await until(() => feedback.classes.has('is-error'));
+    assert.equal(feedback.text, en.graphNameExists);
+    assert.equal(modal.isOpen, true);
+    assert.equal(bars.isOperationInProgress, true);
+    assert.equal(graphService.captures, 0);
+    inputName(modal, 'Different');
+    save.click();
+    await until(() => !bars.isOperationInProgress);
+    assert.equal(feedback.classes.has('is-error'), false);
+    assert.deepEqual(await storage.listGraphs(), ['Different', 'Existing']);
+});

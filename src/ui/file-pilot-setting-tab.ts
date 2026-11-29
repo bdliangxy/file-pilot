@@ -182,6 +182,12 @@ export class FilePilotSettingTab extends PluginSettingTab {
 											new Notice(t('clearInProgress'));
 											return;
 										}
+
+										if (error.code === 'FILE_GRAPH_OPERATION_IN_PROGRESS') {
+											new Notice(t('graphActionAlreadyOpen'));
+											return;
+										}
+
 									}
 									console.error('Failed to clear data:', error);
 									new Notice(t('clearAllDataFailed'));

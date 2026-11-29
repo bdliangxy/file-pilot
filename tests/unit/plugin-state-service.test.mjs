@@ -666,3 +666,77 @@ test('preserves FileRecord IDs across persistence and reload', async () => {
     assert.deepEqual(reloaded.service.getFileRecords(), records);
     assert.equal(reloaded.savedData.length, 0);
 });
+
+test('loads an older data file without an active graph name while preserving records', async () => {
+    const record = makeFileRecord();
+    const stored = makePluginData({ fileRecords: [record], projectName: 'Project' });
+    delete stored.pluginData.activeGraphName;
+    const { service, savedData } = createPluginStateServiceTestContext(PluginStateService, stored);
+    await service.load();
+
+    assert.equal(service.getActiveGraphName(), null);
+    assert.deepEqual(service.getFileRecords(), [record]);
+    assert.equal(service.getProjectName(), 'Project');
+    assert.equal(savedData.length, 0);
+});
+
+test('normalizes invalid persisted active graph names without discarding records', async () => {
+    const record = makeFileRecord();
+    for (const activeGraphName of [42, {}, '', '   ', null]) {
+        const { service } = createPluginStateServiceTestContext(
+            PluginStateService, makePluginData({ fileRecords: [record], activeGraphName }),
+        );
+        await service.load();
+        assert.equal(service.getActiveGraphName(), null);
+        assert.deepEqual(service.getFileRecords(), [record]);
+    }
+});
+
+test('persists active graph names and null while preserving unrelated data', async () => {
+    const record = makeFileRecord();
+    const initial = makePluginData({ fileRecords: [record], projectName: 'Project' });
+    const adapter = createFakeDataAdapter(initial);
+    const service = new PluginStateService(adapter);
+    await service.load();
+
+    await service.setActiveGraphName('Graph A');
+    await service.setActiveGraphName('Graph A');
+    assert.equal(adapter.savedData.length, 1);
+    const reloaded = new PluginStateService(adapter);
+    await reloaded.load();
+    assert.equal(reloaded.getActiveGraphName(), 'Graph A');
+    assert.deepEqual(reloaded.getFileRecords(), [record]);
+    assert.deepEqual(adapter.savedData[0].settingData, initial.settingData);
+
+    await reloaded.setActiveGraphName(null);
+    assert.deepEqual(adapter.savedData.at(-1), initial);
+});
+
+test('preserves the active graph name when persistence fails', async () => {
+    const service = new PluginStateService({
+        loadData: async () => makePluginData({ activeGraphName: 'Original' }),
+        saveData: async () => { throw new Error('Disk failure'); },
+    });
+    await service.load();
+
+    await assert.rejects(service.setActiveGraphName('New'), /Disk failure/);
+    assert.equal(service.getActiveGraphName(), 'Original');
+});
+
+test('rejects active graph changes during clearing and resets the active name', async () => {
+    const { service, savedData } = createPluginStateServiceTestContext(
+        PluginStateService, makePluginData({ activeGraphName: 'Original' }),
+    );
+    await service.load();
+    service.beginClearing();
+    try {
+        await assert.rejects(service.setActiveGraphName('New'), { code: 'CLEAR_IN_PROGRESS' });
+        assert.equal(service.getActiveGraphName(), 'Original');
+        assert.equal(savedData.length, 0);
+        await service.resetAllData();
+        assert.equal(service.getActiveGraphName(), null);
+        assert.equal(savedData.at(-1).pluginData.activeGraphName, null);
+    } finally {
+        service.endClearing();
+    }
+});
