@@ -73,7 +73,7 @@ export const zh = {
 	SameNameFile: `文件 {fileName} 的影子笔记存在命名冲突，${pluginName}已在影子笔记后面添加文件ID，强烈建议手动修改文件名`,
 	scanFailed: `扫描失败`,
 	scanning: `扫描文件夹中`,
-	syncAlreadyInProgress: `正在同步中`,
+	pluginOperationInProgress: `${pluginName} 正在执行其他操作，请稍后重试。`,
 	managedEntryCount:
 		'已管理 {fileCount} 个文件、{folderCount} 个文件夹',
 	emptyFileList:

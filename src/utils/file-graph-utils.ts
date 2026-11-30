@@ -125,7 +125,7 @@ export function enableModalDragging(
 	return controller;
 }
 
-type FileGraphFeedback =
+export type FileGraphFeedback =
 	| {
 		status: 'success';
 		changed: boolean;

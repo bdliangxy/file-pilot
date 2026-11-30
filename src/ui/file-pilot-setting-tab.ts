@@ -173,8 +173,8 @@ export class FilePilotSettingTab extends PluginSettingTab {
 									new Notice(t('clearAllDataSuccess'));
 								} catch (error) {
 									if (error instanceof FilePilotError) {
-										if (error.code === 'SYNC_IN_PROGRESS') {
-											new Notice(t('syncAlreadyInProgress'));
+										if (error.code === 'PLUGIN_OPERATION_IN_PROGRESS') {
+											new Notice(t('pluginOperationInProgress'));
 											return;
 										}
 
@@ -235,54 +235,60 @@ export class FilePilotSettingTab extends PluginSettingTab {
 
 	private async saveSettings(changes: SettingsChanges,): Promise<SettingsUpdateResult | null> {
 		try {
-			const result =
-				await this.filePilot.stateService.updateSettings(changes);
-			// Refresh the displayed scan root in opened FilePilot views.
-			// if refreshing rootpath happens in many places, use subscription.
-			if (result.updated.includes('rootPath')) {
-				this.filePilot.refreshViewRootPath();
-				this.updateRootDependentVisibility();
-			}
-			if (result.updated.includes('projectName')) {
-				this.filePilot.refreshViewProjectName();
-			}
-			if (result.updated.includes('ignorePatterns')) {
-				this.filePilot.refreshViewFileList();
-			}
-			if (result.updated.includes('hideShadowNotesFlag')) {
-				this.filePilot.applyShadowNotesVisibility();
-			}
-			this.showSettingsFeedback({
-				type: 'result',
-				result,
-			});
-			// Show feedback for Portal Note creation or directory tree synchronization.
-			if (result.updated.includes('projectName')) {
-				try {
-					const result = await this.filePilot.portalNoteService
-						.handlePortalNoteProjectNameChange();
-
-					if (result === 'created') {
-						new Notice(t('portalNoteCreated'));
-					}
-				} catch (error) {
-					console.error(
-						'Failed to handle Portal Note project name change:',
-						error,
-					);
-
-					new Notice(t('portalNoteProjectNameChangeFailed'));
+			return await this.filePilot.stateService.runExclusive('settings', async () => {
+				const result =
+					await this.filePilot.stateService.updateSettings(changes);
+				// Refresh the displayed scan root in opened FilePilot views.
+				// if refreshing rootpath happens in many places, use subscription.
+				if (result.updated.includes('rootPath')) {
+					this.filePilot.refreshViewRootPath();
+					this.updateRootDependentVisibility();
 				}
-			}
+				if (result.updated.includes('projectName')) {
+					this.filePilot.refreshViewProjectName();
+				}
+				if (result.updated.includes('ignorePatterns')) {
+					this.filePilot.refreshViewFileList();
+				}
+				if (result.updated.includes('hideShadowNotesFlag')) {
+					this.filePilot.applyShadowNotesVisibility();
+				}
+				this.showSettingsFeedback({
+					type: 'result',
+					result,
+				});
+				// Show feedback for Portal Note creation or directory tree synchronization.
+				if (result.updated.includes('projectName')) {
+					try {
+						const result = await this.filePilot.portalNoteService
+							.handlePortalNoteProjectNameChange();
 
-			return result;
+						if (result === 'created') {
+							new Notice(t('portalNoteCreated'));
+						}
+					} catch (error) {
+						console.error(
+							'Failed to handle Portal Note project name change:',
+							error,
+						);
+
+						new Notice(t('portalNoteProjectNameChangeFailed'));
+					}
+				}
+
+				return result;
+			});
 		} catch (error) {
-			if (
-				error instanceof FilePilotError &&
-				error.code === 'CLEAR_IN_PROGRESS'
-			) {
-				new Notice(t('clearInProgress'));
-				return null;
+			if (error instanceof FilePilotError) {
+				if (error.code === 'CLEAR_IN_PROGRESS') {
+					new Notice(t('clearInProgress'));
+					return null;
+				}
+
+				if (error.code === 'PLUGIN_OPERATION_IN_PROGRESS') {
+					new Notice(t('pluginOperationInProgress'));
+					return null;
+				}
 			}
 			this.showSettingsFeedback({
 				type: 'failure',

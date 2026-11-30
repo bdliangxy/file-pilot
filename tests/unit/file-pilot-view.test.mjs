@@ -54,17 +54,6 @@ function setup(summaryReader = async () => null) {
                 return summaryReader(received);
             },
         },
-        portalNoteService: {
-            buildCurrentPortalTree: () => ({ children: [] }),
-            createPortalNote: async () => false,
-            syncPortalNote: async () => true,
-        },
-        fileGraphService: {
-            syncLocationGraph: async () => ({
-                updatedNoteCount: 0,
-                unchangedNoteCount: 0,
-            }),
-        },
     };
     const view = new FilePilotView({
         app,
@@ -389,7 +378,11 @@ test('scan, Portal Note and graph feedback are shown in order', async () => {
         importedFileCount: 1,
         importedFolderCount: 2,
     };
-    ui.view.filePilot.syncFiles = async () => result;
+    ui.view.filePilot.syncFiles = async () => ({
+        scan: result,
+        portal: { status: 'success', changed: true },
+        graph: { status: 'success', changed: false },
+    });
     await ui.view.onOpen();
     const scanButton = ui.view.rootSetting.controlEl.children[0];
     Notice.messages.length = 0;
@@ -427,11 +420,10 @@ test('scan feedback reports when the Portal Note tree is unchanged', async () =>
     const ui = setup();
 
     ui.view.filePilot.syncFiles = async () => ({
-        importedCount: 0,
-        importedFileCount: 0,
-        importedFolderCount: 0,
+        scan: { importedCount: 0, importedFileCount: 0, importedFolderCount: 0 },
+        portal: { status: 'success', changed: false },
+        graph: { status: 'success', changed: false },
     });
-    ui.view.filePilot.portalNoteService.syncPortalNote = async () => false;
 
     await ui.view.onOpen();
 
@@ -825,50 +817,35 @@ test('Summary events target the current FileRecord ID after a list rerender', as
     await ui.view.onClose();
 });
 
-test('passes the same PortalTreeNode to Portal Note and file graph updates', async () => {
+test('reports graph changes and skips graph feedback after a Portal Note failure', async () => {
     const ui = setup();
-    const tree = { name: 'Project', children: [] };
-    const received = [];
-    let builds = 0;
-
-    ui.view.filePilot.syncFiles = async () => ({
-        importedCount: 0,
-        importedFileCount: 0,
-        importedFolderCount: 0,
-    });
-    ui.view.filePilot.portalNoteService.buildCurrentPortalTree = () => {
-        builds++;
-        return tree;
+    let result = {
+        scan: { importedCount: 0, importedFileCount: 0, importedFolderCount: 0 },
+        portal: { status: 'success', changed: true },
+        graph: { status: 'success', changed: true },
     };
-    ui.view.filePilot.portalNoteService.createPortalNote = async value => {
-        received.push(['create', value]);
-        return false;
-    };
-    ui.view.filePilot.portalNoteService.syncPortalNote = async value => {
-        received.push(['sync', value]);
-        return true;
-    };
-    ui.view.filePilot.fileGraphService.syncLocationGraph = async value => {
-        received.push(['graph', value]);
-        return { updatedNoteCount: 1, unchangedNoteCount: 0 };
-    };
-
+    ui.view.filePilot.syncFiles = async () => result;
     await ui.view.onOpen();
     Notice.messages.length = 0;
-    ui.view.rootSetting.controlEl.children[0].click();
+    const button = ui.view.rootSetting.controlEl.children[0];
+    button.click();
     await flush();
-
-    assert.equal(builds, 1);
-    assert.deepEqual(received.map(([operation]) => operation), [
-        'create', 'sync', 'graph',
-    ]);
-    for (const [, receivedTree] of received) {
-        assert.strictEqual(receivedTree, tree);
-    }
     assert.deepEqual(Notice.messages, [
         'No new files or folders imported',
         'Directory tree updated',
         'File graph updated',
+    ]);
+
+    result = {
+        ...result,
+        portal: { status: 'failure', error: new Error('portal failure') },
+        graph: { status: 'skipped' },
+    };
+    button.click();
+    await flush();
+    assert.deepEqual(Notice.messages.slice(3), [
+        'No new files or folders imported',
+        'Failed to update directory tree',
     ]);
     await ui.view.onClose();
 });

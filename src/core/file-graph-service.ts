@@ -338,10 +338,6 @@ export class FileGraphService {
 	async syncLocationGraph(
 		tree: PortalTreeNode,
 	): Promise<LocationGraphSyncResult> {
-		if (this.stateService.isClearingData) {
-			throw new FilePilotError('CLEAR_IN_PROGRESS');
-		}
-
 		const relations = collectPortalTreeRelations(tree);
 
 		// Extract all FileRecords from the Portal Tree relationships.
@@ -442,10 +438,6 @@ export class FileGraphService {
 		let unchangedNoteCount = 0;
 
 		for (const update of updates) {
-			if (this.stateService.isClearingData) {
-				throw new FilePilotError('CLEAR_IN_PROGRESS');
-			}
-
 			const links = update.targets.map((record) => {
 				const target = notesById.get(record.id);
 

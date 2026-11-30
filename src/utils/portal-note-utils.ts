@@ -33,6 +33,14 @@ export function showPortalNoteFeedback(
 
 	if (error instanceof FilePilotError) {
 		switch (error.code) {
+			case 'CLEAR_IN_PROGRESS':
+				new Notice(t('clearInProgress'));
+				return;
+
+			case 'PLUGIN_OPERATION_IN_PROGRESS':
+				new Notice(t('pluginOperationInProgress'));
+				return;
+
 			case 'PORTAL_NOTE_NOT_FOUND':
 				new Notice(t('portalNoteNotFound'));
 				return;

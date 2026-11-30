@@ -64,6 +64,7 @@ async function setup(data = makePluginData()) {
     return {
         service,
         savedData,
+        plugin,
         tab,
         settings,
         rootInput: settings[0].texts[0],
@@ -250,6 +251,7 @@ test('failed persistence also restores the root and reports an error', async (t)
 test('an in-flight save does not replace edits typed after submission', async () => {
     let finishSave;
     const stateService = {
+        runExclusive: async (_operation, action) => action(),
         getRootPath() { return 'saved'; },
         getProjectName() { return ''; },
         getIgnorePatterns() { return []; },
@@ -403,4 +405,55 @@ test('invalid project name shows localized validation feedback without refreshin
     assert.equal(ui.projectNameRefreshes, 0);
     assert.equal(ui.savedData.length, 0);
     assert.match(Notice.messages.at(-1), /at most 30 characters/);
+});
+
+test('settings save holds the lock through Portal Note name changes', async () => {
+    const ui = await setup();
+    let release;
+    let started;
+    const pending = new Promise(resolve => { release = resolve; });
+    const ready = new Promise(resolve => { started = resolve; });
+    ui.plugin.portalNoteService.handlePortalNoteProjectNameChange = async () => {
+        started();
+        await pending;
+        return 'unchanged';
+    };
+    ui.projectNameInput.edit('New Project');
+    const running = ui.save.click();
+    try {
+        await ready;
+        assert.equal(ui.service.activeOperation, 'settings');
+        assert.equal(ui.service.getProjectName(), 'New Project');
+        assert.equal(ui.savedData.length, 1);
+        for (const operation of ['sync', 'clear', 'portal']) {
+            await assert.rejects(
+                ui.service.runExclusive(operation, async () => assert.fail('Conflicting action ran')),
+                { code: 'PLUGIN_OPERATION_IN_PROGRESS' },
+            );
+        }
+        await ui.save.click();
+        assert.match(Notice.messages.at(-1), /another operation/);
+        assert.equal(ui.savedData.length, 1);
+    } finally {
+        release();
+        await running;
+    }
+    assert.equal(ui.service.activeOperation, null);
+});
+
+test('settings save rejects active sync, portal and clear operations without persisting', async () => {
+    const ui = await setup();
+    ui.projectNameInput.edit('Blocked Project');
+    for (const operation of ['sync', 'portal', 'clear']) {
+        await ui.service.runExclusive(operation, async () => {
+            await ui.save.click();
+            assert.equal(ui.service.getProjectName(), '');
+            assert.equal(ui.savedData.length, 0);
+            assert.equal(ui.service.activeOperation, operation);
+            assert.match(Notice.messages.at(-1), operation === 'clear' ? /Data clearing/ : /another operation/);
+        });
+    }
+    await ui.save.click();
+    assert.equal(ui.service.getProjectName(), 'Blocked Project');
+    assert.equal(ui.service.activeOperation, null);
 });

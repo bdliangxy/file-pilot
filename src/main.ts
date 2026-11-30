@@ -35,10 +35,17 @@ import {
 	isDirectlyBelowTable,
 } from './ui/file-reference-suggest';
 import { PortalNoteService } from './core/portal-note-service';
-import { showPortalNoteFeedback } from './utils/portal-note-utils';
+import { showPortalNoteFeedback, type PortalNoteFeedback } from './utils/portal-note-utils';
+import type { FileGraphFeedback } from './utils/file-graph-utils';
 import { FileGraphService } from './core/file-graph-service';
 import { FileGraphStorage } from './data/file-graph-storage';
 import { FileGraphStatusBars } from './ui/file-graph-status-bar';
+
+export interface FullSyncResult {
+	scan: SyncResult;
+	portal: PortalNoteFeedback | { status: 'created' };
+	graph: FileGraphFeedback | { status: 'skipped' };
+}
 
 export default class FilePilotPlugin extends Plugin {
 	// The state service owns plugin settings and FileRecord data.
@@ -254,11 +261,14 @@ export default class FilePilotPlugin extends Plugin {
 			callback: () => {
 				void (async () => {
 					try {
-						const tree =
-							this.portalNoteService.buildCurrentPortalTree();
-
-						const changed =
-							await this.portalNoteService.syncPortalNote(tree);
+						const changed = await this.stateService.runExclusive(
+							'portal',
+							async () => {
+								const tree =
+									this.portalNoteService.buildCurrentPortalTree();
+								return await this.portalNoteService.syncPortalNote(tree);
+							},
+						);
 
 						showPortalNoteFeedback({
 							status: 'success',
@@ -314,25 +324,49 @@ export default class FilePilotPlugin extends Plugin {
 		);
 	}
 
-	async syncFiles(): Promise<SyncResult> {
-		if (this.stateService.isClearingData) {
-			throw new FilePilotError(
-				'CLEAR_IN_PROGRESS',
-				'Cannot scan while clearing data',
+	async syncFiles(): Promise<FullSyncResult> {
+		return this.stateService.runExclusive('sync', async () => {
+			const scan = await this.fileSyncService.syncFiles(
+				this.stateService.getFileScope(),
 			);
-		}
 
-		const result = await this.fileSyncService.syncFiles(
-			this.stateService.getFileScope(),
-		);
+			// Rebuild references after new FileRecords are persisted.
+			if (scan.importedCount > 0) {
+				this.rebuildFileReferenceIndex();
+			}
 
-		// Rebuild references after new FileRecords are persisted.
-		if (result.importedCount > 0) {
-			this.rebuildFileReferenceIndex();
-		}
+			try {
+				const tree = this.portalNoteService.buildCurrentPortalTree();
+				const created = await this.portalNoteService.createPortalNote(tree);
+				const portal: FullSyncResult['portal'] = created
+					? { status: 'created' }
+					: {
+						status: 'success',
+						changed: await this.portalNoteService.syncPortalNote(tree),
+					};
 
-		return result;
-
+				// Update the graph only after the Portal Note succeeds.
+				try {
+					const result = await this.fileGraphService.syncLocationGraph(tree);
+					return {
+						scan,
+						portal,
+						graph: {
+							status: 'success',
+							changed: result.updatedNoteCount > 0,
+						},
+					};
+				} catch (error) {
+					return { scan, portal, graph: { status: 'failure', error } };
+				}
+			} catch (error) {
+				return {
+					scan,
+					portal: { status: 'failure', error },
+					graph: { status: 'skipped' },
+				};
+			}
+		});
 	}
 
 	refreshViewRootPath(): void {
@@ -379,13 +413,6 @@ export default class FilePilotPlugin extends Plugin {
 	}
 
 	async clearUserData(): Promise<void> {
-		if (this.fileSyncService.isSyncInProgress) {
-			throw new FilePilotError(
-				'SYNC_IN_PROGRESS',
-				'Cannot clear data while scanning',
-			);
-		}
-
 		if (this.fileGraphStatusBars?.isOperationInProgress) {
 			throw new FilePilotError(
 				'FILE_GRAPH_OPERATION_IN_PROGRESS',

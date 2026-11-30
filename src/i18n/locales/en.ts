@@ -74,7 +74,7 @@ export const en = {
 	SameNameFile: `The Shadow Note for file {fileName} has a naming conflict. ${pluginName} has appended a file ID to the end. It is strongly recommended that you manually rename the file.`,
 	scanFailed: `Scan failed`,
 	scanning: `scanning folder`,
-	syncAlreadyInProgress: `Sync already in progress`,
+	pluginOperationInProgress: `${pluginName} is executing another operation. Please try again later.`,
 	managedEntryCount:
 		'Managed: {fileCount} files, {folderCount} folders',
 	emptyFileList:

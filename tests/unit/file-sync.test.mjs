@@ -180,33 +180,6 @@ test('propagates persistence failures', async () => {
 	);
 });
 
-test('rejects a concurrent sync while one is already running', async () => {
-	let releaseScan;
-	const scanner = {
-		scan() {
-			return new Promise((resolve) => {
-				releaseScan = () => resolve([]);
-			});
-		},
-	};
-	const service = new FileSyncService(
-		scanner,
-		createFakeShadowNoteService(),
-		async () => {},
-		() => [],
-	);
-
-	const firstSync = service.syncFiles(makeScope());
-
-	await assert.rejects(
-		service.syncFiles(makeScope()),
-		(error) => error instanceof FilePilotError && error.code === 'SYNC_IN_PROGRESS',
-	);
-
-	releaseScan();
-	await firstSync;
-});
-
 test('allows retry after a failed sync', async () => {
 	let scanCount = 0;
 	const scanner = {

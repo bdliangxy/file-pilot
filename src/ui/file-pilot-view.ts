@@ -191,82 +191,47 @@ export class FilePilotView extends ItemView {
 					button.setButtonText(t('scanning'));
 
 					try {
-						try {
-							const result = await this.filePilot.syncFiles();
+						const { scan, portal, graph } = await this.filePilot.syncFiles();
 
-							if (result.importedCount > 0) {
-								new Notice(t('scanCompleted', {
-									fileCount: result.importedFileCount,
-									folderCount: result.importedFolderCount,
-								}));
-							} else {
-								new Notice(t('noNewImportedEntries'));
-							}
-
-							this.refreshFileList();
-						} catch (error) {
-							if (error instanceof FilePilotError) {
-								switch (error.code) {
-									case 'SYNC_IN_PROGRESS':
-										new Notice(t('syncAlreadyInProgress'));
-										return;
-
-									case 'SCAN_ROOT_NOT_CONFIGURED':
-										new Notice(t('scanRootNotConfigured'));
-										return;
-
-									case 'CLEAR_IN_PROGRESS':
-										new Notice(t('clearInProgress'));
-										return;
-								}
-							}
-
-							console.error('File Pilot scan failed:', error);
-							new Notice(t('scanFailed'));
-							return;
+						if (scan.importedCount > 0) {
+							new Notice(t('scanCompleted', {
+								fileCount: scan.importedFileCount,
+								folderCount: scan.importedFolderCount,
+							}));
+						} else {
+							new Notice(t('noNewImportedEntries'));
 						}
 
-						try {
-							const tree =
-								this.filePilot.portalNoteService.buildCurrentPortalTree();
+						this.refreshFileList();
 
-							const created =
-								await this.filePilot.portalNoteService.createPortalNote(tree);
-
-							if (created) {
-								new Notice(t('portalNoteCreated'));
-							} else {
-								const treeChanged =
-									await this.filePilot.portalNoteService.syncPortalNote(tree);
-
-								showPortalNoteFeedback({
-									status: 'success',
-									changed: treeChanged,
-								});
-							}
-
-							// Update the file graph after the Portal Note succeeds.
-							try {
-								const graphResult =
-									await this.filePilot.fileGraphService.syncLocationGraph(tree);
-
-								showFileGraphFeedback({
-									status: 'success',
-									changed: graphResult.updatedNoteCount > 0,
-								});
-							} catch (error) {
-								showFileGraphFeedback({
-									status: 'failure',
-									error,
-								});
-							}
-
-						} catch (error) {
-							showPortalNoteFeedback({
-								status: 'failure',
-								error,
-							});
+						if (portal.status === 'created') {
+							new Notice(t('portalNoteCreated'));
+						} else {
+							showPortalNoteFeedback(portal);
 						}
+
+						if (graph.status !== 'skipped') {
+							showFileGraphFeedback(graph);
+						}
+					} catch (error) {
+						if (error instanceof FilePilotError) {
+							switch (error.code) {
+								case 'PLUGIN_OPERATION_IN_PROGRESS':
+									new Notice(t('pluginOperationInProgress'));
+									return;
+
+								case 'SCAN_ROOT_NOT_CONFIGURED':
+									new Notice(t('scanRootNotConfigured'));
+									return;
+
+								case 'CLEAR_IN_PROGRESS':
+									new Notice(t('clearInProgress'));
+									return;
+							}
+						}
+
+						console.error('File Pilot scan failed:', error);
+						new Notice(t('scanFailed'));
 					} finally {
 						this.scanning = false;
 						button.setDisabled(false);

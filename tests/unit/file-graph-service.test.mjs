@@ -263,16 +263,6 @@ test('graph synchronization of an empty tree writes an empty root links property
     assert.deepEqual(f.properties('Project.md')['file-pilot-links'], []);
 });
 
-test('data clearing prevents graph writes', async () => {
-    const f = createFixture({ clearing: true });
-    await assert.rejects(
-        f.service.syncLocationGraph(f.tree),
-        error => error instanceof FilePilotError
-            && error.code === 'CLEAR_IN_PROGRESS',
-    );
-    assert.deepEqual(f.writes, []);
-});
-
 test('queries native incoming and outgoing connections with independent link sources', () => {
     const f = createFixture({
         extraFiles: {

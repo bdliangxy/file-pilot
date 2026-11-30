@@ -11,7 +11,7 @@ import { makeFileRecord } from '../factories/file-record.mjs';
 import { makePluginData } from '../factories/plugin-data.mjs';
 import { TFile } from '../fakes/obsidian-watcher.mjs';
 import { FileSystemAdapter } from '../fakes/obsidian-plugin.mjs';
-import { FakeElement } from '../fakes/obsidian-view.mjs';
+import { FakeElement, Notice } from '../fakes/obsidian-view.mjs';
 
 const jiti = createJiti(import.meta.url, {
     alias: {
@@ -172,6 +172,7 @@ test('onload indexes persisted FileRecords before any scan', async (t) => {
 
 test('successful scan makes imported records searchable and no-op scans skip rebuilding', async (t) => {
     const { plugin } = await setup(t, { scannedFileNames: ['report.pdf'] });
+    plugin.fileGraphService.syncLocationGraph = async () => ({ updatedNoteCount: 0, unchangedNoteCount: 0 });
     const rebuildCalls = [];
     const referenceService = plugin.fileReferenceService;
     const originalRebuild = referenceService.rebuildReferenceIndex.bind(referenceService);
@@ -183,14 +184,17 @@ test('successful scan makes imported records searchable and no-op scans skip reb
     const first = await plugin.syncFiles();
     const records = plugin.stateService.getFileRecords();
 
-    assert.equal(first.importedCount, 1);
+    assert.equal(first.scan.importedCount, 1);
+    assert.deepEqual(first.portal, { status: 'created' });
+    assert.deepEqual(first.graph, { status: 'success', changed: false });
     assert.equal(records.length, 1);
     assert.equal(lookup(plugin, records[0].id).kind, 'found');
     assert.equal(referenceService.resolveFileId(records[0].id)?.path, 'report.pdf');
     assert.deepEqual(rebuildCalls, [1]);
 
     const second = await plugin.syncFiles();
-    assert.equal(second.importedCount, 0);
+    assert.equal(second.scan.importedCount, 0);
+    assert.deepEqual(second.portal, { status: 'success', changed: false });
     assert.deepEqual(rebuildCalls, [1]);
 });
 
@@ -200,9 +204,156 @@ test('failed scan persistence does not publish an uncommitted reference', async 
         throw new Error('simulated persistence failure');
     };
 
+    let portalCalls = 0;
+    plugin.portalNoteService.createPortalNote = async () => { portalCalls++; return true; };
     await assert.rejects(plugin.syncFiles(), /simulated persistence failure/);
+    assert.equal(portalCalls, 0);
+    assert.equal(plugin.stateService.activeOperation, null);
     assert.deepEqual(plugin.stateService.getFileRecords(), []);
     assert.equal(plugin.fileReferenceService.resolveFileId(ID_A), undefined);
+});
+
+function operationGate() {
+    let release;
+    let markStarted;
+    const started = new Promise(resolve => { markStarted = resolve; });
+    const pending = new Promise(resolve => { release = resolve; });
+    return { started, markStarted, pending, release };
+}
+
+function portalCommand(plugin) {
+    const command = plugin.registeredCommands.find(item => item.id === 'update-portal-note-tree');
+    assert.ok(command);
+    return command.callback;
+}
+
+test('full sync holds the same lock and tree through Portal Note and graph updates', async t => {
+    const { plugin } = await setup(t, { scannedFileNames: ['report.pdf'] });
+    const portalGate = operationGate();
+    const graphGate = operationGate();
+    const calls = [];
+    const tree = { children: [] };
+    plugin.portalNoteService.buildCurrentPortalTree = () => {
+        calls.push('build');
+        assert.equal(plugin.stateService.activeOperation, 'sync');
+        return tree;
+    };
+    plugin.portalNoteService.createPortalNote = async value => {
+        assert.strictEqual(value, tree);
+        calls.push('create');
+        return false;
+    };
+    plugin.portalNoteService.syncPortalNote = async value => {
+        assert.strictEqual(value, tree);
+        calls.push('portal');
+        portalGate.markStarted();
+        await portalGate.pending;
+        return true;
+    };
+    plugin.fileGraphService.syncLocationGraph = async value => {
+        assert.strictEqual(value, tree);
+        calls.push('graph');
+        graphGate.markStarted();
+        await graphGate.pending;
+        return { updatedNoteCount: 1, unchangedNoteCount: 0 };
+    };
+    const running = plugin.syncFiles();
+    try {
+        await portalGate.started;
+        for (const gate of [portalGate, graphGate]) {
+            await gate.started;
+            assert.equal(plugin.stateService.activeOperation, 'sync');
+            assert.equal(plugin.stateService.getFileRecordCount(), 1);
+            await assert.rejects(plugin.syncFiles(), { code: 'PLUGIN_OPERATION_IN_PROGRESS' });
+            await assert.rejects(plugin.clearUserData(), { code: 'PLUGIN_OPERATION_IN_PROGRESS' });
+            Notice.messages.length = 0;
+            portalCommand(plugin)();
+            await new Promise(resolve => setImmediate(resolve));
+            assert.match(Notice.messages.at(-1), /another operation/);
+            gate.release();
+        }
+        assert.deepEqual(await running, {
+            scan: { importedCount: 1, importedFileCount: 1, importedFolderCount: 0 },
+            portal: { status: 'success', changed: true },
+            graph: { status: 'success', changed: true },
+        });
+        assert.deepEqual(calls, ['build', 'create', 'portal', 'graph']);
+        assert.equal(plugin.stateService.activeOperation, null);
+    } finally {
+        portalGate.release();
+        graphGate.release();
+        await running;
+    }
+});
+
+test('Portal Note failure skips graph updates while graph failure preserves completed stages', async t => {
+    const { plugin } = await setup(t, { scannedFileNames: ['report.pdf'] });
+    const portalError = new Error('portal failure');
+    const graphError = new Error('graph failure');
+    let graphCalls = 0;
+    plugin.portalNoteService.createPortalNote = async () => { throw portalError; };
+    plugin.fileGraphService.syncLocationGraph = async () => {
+        graphCalls++;
+        throw graphError;
+    };
+    const first = await plugin.syncFiles();
+    assert.equal(first.scan.importedCount, 1);
+    assert.deepEqual(first.portal, { status: 'failure', error: portalError });
+    assert.deepEqual(first.graph, { status: 'skipped' });
+    assert.equal(graphCalls, 0);
+    assert.equal(plugin.stateService.getFileRecordCount(), 1);
+    assert.equal(plugin.stateService.activeOperation, null);
+
+    plugin.portalNoteService.createPortalNote = async () => true;
+    const second = await plugin.syncFiles();
+    assert.equal(second.scan.importedCount, 0);
+    assert.deepEqual(second.portal, { status: 'created' });
+    assert.deepEqual(second.graph, { status: 'failure', error: graphError });
+    assert.equal(graphCalls, 1);
+    assert.equal(plugin.stateService.activeOperation, null);
+});
+
+test('independent Portal Note command holds its lock until completion and rejects competing commands', async t => {
+    const { plugin } = await setup(t);
+    const gate = operationGate();
+    let builds = 0;
+    const tree = { children: [] };
+    plugin.portalNoteService.buildCurrentPortalTree = () => {
+        builds++;
+        assert.equal(plugin.stateService.activeOperation, 'portal');
+        return tree;
+    };
+    plugin.portalNoteService.syncPortalNote = async value => {
+        assert.strictEqual(value, tree);
+        gate.markStarted();
+        await gate.pending;
+        throw new Error('portal failure');
+    };
+    const command = portalCommand(plugin);
+    Notice.messages.length = 0;
+    command();
+    try {
+        await gate.started;
+        assert.equal(plugin.stateService.activeOperation, 'portal');
+        await assert.rejects(plugin.syncFiles(), { code: 'PLUGIN_OPERATION_IN_PROGRESS' });
+        await assert.rejects(plugin.clearUserData(), { code: 'PLUGIN_OPERATION_IN_PROGRESS' });
+        command();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(builds, 1);
+        assert.match(Notice.messages.at(-1), /another operation/);
+    } finally {
+        gate.release();
+        await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(plugin.stateService.activeOperation, null);
+    assert.equal(Notice.messages.at(-1), 'Failed to update directory tree');
+
+    await plugin.stateService.runExclusive('clear', async () => {
+        command();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(builds, 1);
+        assert.equal(Notice.messages.at(-1), 'Data clearing in progress');
+    });
 });
 
 test('deleting a managed Shadow Note removes its reference from the index', async (t) => {

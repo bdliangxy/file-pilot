@@ -6,13 +6,13 @@ The following views show direct component dependencies within the same plugin.
 
 ```mermaid
 flowchart TD
-    View["FilePilotView"] -->|"Display data"| Main["FilePilotPlugin"]
-    Settings["FilePilotSettingTab"] -->|"Save settings"| State["PluginStateService"]
+    View["FilePilotView"] -->|"Display data and request sync"| Main["FilePilotPlugin"]
+    Settings["FilePilotSettingTab"] -->|"Save settings under operation lock"| State["PluginStateService"]
     Settings -->|"Clear plugin data"| Main
     Settings -->|"Edit rules"| IgnoreSection["IgnoreRulesSettingSection"]
     IgnoreSection -->|"Read rules"| State
 
-    Main -->|"Read and save data; coordinate clearing"| State
+    Main -->|"Read and save data; coordinate operations"| State
     Main -->|"Run sync"| Sync["FileSyncService"]
     Main -->|"Execute file actions"| Action["FileActionService"]
     Sync -->|"Scan"| Scanner["FileScanner"]
@@ -29,7 +29,6 @@ flowchart TD
     Main -->|"Read summaries and clear notes"| Shadow["ShadowNoteService"]
     View["FilePilotView"] -->|"Watch Summary changes"| Watcher
     View -->|"Read and edit summaries"| Shadow
-    View -->|"Update tree after scan"| Portal
     Settings["FilePilotSettingTab"] -->|"Handle project name changes"| Portal
 
     Watcher -->|"Read and remove records"| State["PluginStateService"]
@@ -46,7 +45,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Main["FilePilotPlugin"] -->|"Initialize graph service"| Graph["FileGraphService"]
+    Main["FilePilotPlugin"] -->|"Initialize and synchronize graph"| Graph["FileGraphService"]
     Main -->|"Initialize graph storage"| Storage["FileGraphStorage"]
     Main -->|"Register relation editor"| GraphMenu["ObsidianUI"]
     GraphMenu -->|"Open relation editor"| Modal["FileGraphRelationModal"]
@@ -64,9 +63,8 @@ flowchart TD
     Modal -->|"Identify managed folders"| State
     Modal -->|"Show graph feedback and enable dragging"| GraphUtils["FileGraphUtils"]
 
-    View["FilePilotView"] -->|"Build shared tree and update Portal Note"| Portal["PortalNoteService"]
-    View -->|"Synchronize graph links"| Graph
-    View -->|"Show graph feedback"| GraphUtils
+    Main -->|"Build shared tree and update Portal Note"| Portal["PortalNoteService"]
+    View["FilePilotView"] -->|"Show graph feedback"| GraphUtils
 
     Portal -->|"Build PortalTreeNode"| PortalTree["PortalTreeUtils"]
     Graph -->|"Read settings and clearing state"| State
