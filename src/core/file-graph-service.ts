@@ -517,6 +517,9 @@ export class FileGraphService {
 			return false;
 		}
 
+		// Persist the dirty flag before changing the working graph.
+		await this.stateService.markGraphDirty();
+
 		await this.app.fileManager.processFrontMatter(
 			note,
 			(frontmatter: Record<string, unknown>) => {
@@ -627,6 +630,9 @@ export class FileGraphService {
 		if (existing.some(matchesTarget) === connected) {
 			return false;
 		}
+
+		// Persist the dirty flag before changing the working graph.
+		await this.stateService.markGraphDirty();
 
 		let changed = false;
 

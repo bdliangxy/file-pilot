@@ -178,7 +178,7 @@ export const zh = {
 	graphNameExists: '已存在同名图谱',
 	graphOperationFailed: '图谱操作失败：{error}',
 	graphStateUpdateFailed:
-		'{message}，但当前图谱名称更新失败。',
+		'{message}，但当前图谱状态更新失败。',
 	graphActionAlreadyOpen:
 		'已有其他图谱操作窗口打开。',
 	graphActiveNameChanged:

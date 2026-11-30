@@ -8,6 +8,7 @@ export function makePluginData({
 	fileRecords = [], 
 	version = 1,
 	activeGraphName = null,
+	graphDirty = false,
 } = {}) {
 	return {
 		settingData: {
@@ -24,6 +25,7 @@ export function makePluginData({
 			version,
 			fileRecords: structuredClone(fileRecords),
 			activeGraphName,
+			graphDirty,
 		},
 	};
 }

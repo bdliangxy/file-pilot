@@ -438,8 +438,9 @@ export class FileGraphStatusBar extends Component {
 					snapshot,
 				);
 
-				return this.updateActiveName(
+				return this.updateGraphState(
 					name,
+					false,
 					t('graphSaved', { name }),
 				);
 			}
@@ -459,8 +460,9 @@ export class FileGraphStatusBar extends Component {
 					this.stateService.getActiveGraphName() ===
 					action.name
 				) {
-					return this.updateActiveName(
+					return this.updateGraphState(
 						name,
+						this.stateService.getGraphState().graphDirty,
 						message,
 					);
 				}
@@ -488,8 +490,9 @@ export class FileGraphStatusBar extends Component {
 					this.stateService.getActiveGraphName() ===
 					action.name
 				) {
-					return this.updateActiveName(
+					return this.updateGraphState(
 						null,
+						true,
 						message,
 					);
 				}
@@ -522,17 +525,18 @@ export class FileGraphStatusBar extends Component {
 		}
 	}
 
-	private async updateActiveName(
+	private async updateGraphState(
 		name: string | null,
+		dirty: boolean,
 		message: string,
 	): Promise<string> {
 		try {
-			await this.stateService.setActiveGraphName(name);
+			await this.stateService.setGraphState(name, dirty);
 
 			return message;
 		} catch (error) {
 			console.error(
-				'Failed to persist active graph name:',
+				'Failed to persist graph state:',
 				error,
 			);
 

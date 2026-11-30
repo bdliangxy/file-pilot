@@ -79,14 +79,14 @@ async function until(predicate, message = 'Asynchronous operation did not comple
     }
 }
 
-async function setup(t, { names = [], activeName = null } = {}) {
+async function setup(t, { names = [], activeName = null, graphDirty = false } = {}) {
     const directory = await mkdtemp(join(tmpdir(), 'file-pilot-graph-ui-'));
     t.after(() => rm(directory, { recursive: true, force: true }));
     const storage = new FileGraphStorage(directory);
     for (const name of names) await storage.saveGraph(name, snapshot);
 
     const state = new PluginStateService(createFakeDataAdapter(
-        makePluginData({ activeGraphName: activeName }),
+        makePluginData({ activeGraphName: activeName, graphDirty }),
     ));
     await state.load();
 
@@ -215,7 +215,7 @@ test('shows only the empty message before any snapshots are saved', async t => {
 });
 
 test('saves, overwrites and saves as while refreshing both graph toolbars', async t => {
-    const { leaves, app, storage, state, graphService } = await setup(t);
+    const { leaves, app, storage, state, graphService } = await setup(t, { graphDirty: true });
     const [first, second] = leaves;
     button(first.view.containerEl, en.graphSave).click();
     let modal = currentModal(app);
@@ -225,8 +225,9 @@ test('saves, overwrites and saves as while refreshing both graph toolbars', asyn
     button(modal.contentEl, en.graphSave).click();
     await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     await until(() => selector(second).text === 'Current graph: Graph A');
-    assert.equal(state.getActiveGraphName(), 'Graph A');
+    assert.deepEqual(state.getGraphState(), { activeGraphName: 'Graph A', graphDirty: false });
     assert.deepEqual(await storage.loadGraph('Graph A'), snapshot);
+    await state.markGraphDirty();
 
     button(second.view.containerEl, en.graphSave).click();
     modal = currentModal(app);
@@ -235,6 +236,8 @@ test('saves, overwrites and saves as while refreshing both graph toolbars', asyn
     await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     assert.equal(graphService.captures, 2);
     assert.deepEqual(await storage.listGraphs(), ['Graph A']);
+    assert.equal(state.getGraphState().graphDirty, false);
+    await state.markGraphDirty();
 
     button(first.view.containerEl, en.graphSave).click();
     modal = currentModal(app);
@@ -247,12 +250,12 @@ test('saves, overwrites and saves as while refreshing both graph toolbars', asyn
     await until(() => leaves.slice(0, 2).every(leaf => selector(leaf).text === 'Current graph: Graph B'));
     assert.deepEqual(await storage.listGraphs(), ['Graph A', 'Graph B']);
     assert.deepEqual(await storage.loadGraph('Graph A'), snapshot);
-    assert.equal(state.getActiveGraphName(), 'Graph B');
+    assert.deepEqual(state.getGraphState(), { activeGraphName: 'Graph B', graphDirty: false });
 });
 
 test('renames and deletes current or inactive snapshots without capturing graph relations', async t => {
     const { leaves, app, storage, state, graphService } = await setup(t, {
-        names: ['Active', 'Other'], activeName: 'Active',
+        names: ['Active', 'Other'], activeName: 'Active', graphDirty: true,
     });
     const [first, second] = leaves;
     await menuAction(first, 'Other', en.graphRename);
@@ -260,7 +263,7 @@ test('renames and deletes current or inactive snapshots without capturing graph 
     inputName(modal, 'Renamed other');
     button(modal.contentEl, en.graphRename).click();
     await until(() => !state.isOperationInProgress && app.openModals.size === 0);
-    assert.equal(state.getActiveGraphName(), 'Active');
+    assert.deepEqual(state.getGraphState(), { activeGraphName: 'Active', graphDirty: true });
 
     await menuAction(second, 'Active', en.graphRename);
     modal = currentModal(app);
@@ -269,19 +272,21 @@ test('renames and deletes current or inactive snapshots without capturing graph 
     await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     await until(() => selector(first).text === 'Current graph: Current');
     assert.deepEqual(await storage.loadGraph('Current'), snapshot);
+    assert.deepEqual(state.getGraphState(), { activeGraphName: 'Current', graphDirty: true });
 
     await menuAction(first, 'Renamed other', en.graphDelete);
     modal = currentModal(app);
     button(modal.contentEl, en.graphDelete).click();
     await until(() => !state.isOperationInProgress && app.openModals.size === 0);
-    assert.equal(state.getActiveGraphName(), 'Current');
+    assert.deepEqual(state.getGraphState(), { activeGraphName: 'Current', graphDirty: true });
+    await state.setGraphState('Current', false);
 
     await menuAction(second, 'Current', en.graphDelete);
     modal = currentModal(app);
     button(modal.contentEl, en.graphDelete).click();
     await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     await until(() => leaves.slice(0, 2).every(leaf => selector(leaf).text === en.graphUnsaved));
-    assert.equal(state.getActiveGraphName(), null);
+    assert.deepEqual(state.getGraphState(), { activeGraphName: null, graphDirty: true });
     assert.deepEqual(await storage.listGraphs(), []);
     assert.equal(graphService.captures, 0);
 });
@@ -397,9 +402,9 @@ test('dialog submission rechecks the shared lock and refuses a stale overwrite t
     modal.close();
 });
 
-test('save, rename and delete retain the lock through active name persistence', async t => {
+test('save, rename and delete retain the lock through graph state persistence', async t => {
     const { leaves, app, state, storage, workspace } = await setup(t);
-    const persist = state.setActiveGraphName.bind(state);
+    const persist = state.setGraphState.bind(state);
     const cases = [
         { kind: 'save', label: en.graphSave, name: 'First', oldName: null },
         { kind: 'rename', label: en.graphRename, name: 'Renamed', oldName: 'First' },
@@ -409,11 +414,12 @@ test('save, rename and delete retain the lock through active name persistence', 
         let release;
         let entered = false;
         const pending = new Promise(resolve => { release = resolve; });
-        state.setActiveGraphName = async value => {
+        state.setGraphState = async (value, dirty) => {
             entered = true;
             assert.equal(value, name);
+            assert.equal(dirty, kind === 'delete');
             await pending;
-            return persist(value);
+            return persist(value, dirty);
         };
         if (kind === 'save') {
             button(leaves[0].view.containerEl, label).click();
@@ -441,7 +447,7 @@ test('save, rename and delete retain the lock through active name persistence', 
         const expected = name === null ? en.graphUnsaved : 'Current graph: ' + name;
         await until(() => leaves.filter(leaf => leaf.getViewState().type === 'graph')
             .every(leaf => selector(leaf).text === expected));
-        assert.equal(state.getActiveGraphName(), name);
+        assert.deepEqual(state.getGraphState(), { activeGraphName: name, graphDirty: kind === 'delete' });
         if (kind === 'rename') {
             const newLeaf = graphLeaf();
             leaves.push(newLeaf);
@@ -454,7 +460,7 @@ test('save, rename and delete retain the lock through active name persistence', 
 
 test('failed graph persistence releases the lock without changing any toolbar name', async t => {
     const { leaves, app, state, storage } = await setup(t, {
-        names: ['Active'], activeName: 'Active',
+        names: ['Active'], activeName: 'Active', graphDirty: true,
     });
     const saveGraph = storage.saveGraph.bind(storage);
     storage.saveGraph = async () => { throw new Error('disk failure'); };
@@ -470,11 +476,32 @@ test('failed graph persistence releases the lock without changing any toolbar na
     await until(() => feedback.classes.has('is-error'));
     assert.match(feedback.text, /disk failure/);
     assert.equal(state.activeOperation, null);
-    assert.equal(state.getActiveGraphName(), 'Active');
+    assert.deepEqual(state.getGraphState(), { activeGraphName: 'Active', graphDirty: true });
     assert.deepEqual(await storage.listGraphs(), ['Active']);
     assert.ok(leaves.slice(0, 2).every(leaf => selector(leaf).text === 'Current graph: Active'));
     storage.saveGraph = saveGraph;
     save.click();
     await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     await until(() => leaves.slice(0, 2).every(leaf => selector(leaf).text === 'Current graph: Failed'));
+});
+
+test('reports a saved snapshot with failed state persistence without clearing dirty flag', async t => {
+    const { leaves, app, state, storage } = await setup(t, {
+        names: ['Active'], activeName: 'Active', graphDirty: true,
+    });
+    const persist = state.setGraphState.bind(state);
+    state.setGraphState = async () => { throw new Error('state write failed'); };
+    button(leaves[0].view.containerEl, en.graphSave).click();
+    const modal = currentModal(app);
+    const mode = descendants(modal.contentEl, el => el.tag === 'select')[0];
+    mode.value = 'new';
+    mode.dispatch('change');
+    inputName(modal, 'Saved copy');
+    button(modal.contentEl, en.graphSave).click();
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
+    assert.deepEqual(await storage.loadGraph('Saved copy'), snapshot);
+    assert.deepEqual(state.getGraphState(), { activeGraphName: 'Active', graphDirty: true });
+    assert.match(Notice.messages.at(-1), /failed to update the graph state/);
+    assert.ok(leaves.slice(0, 2).every(leaf => selector(leaf).text === 'Current graph: Active'));
+    state.setGraphState = persist;
 });

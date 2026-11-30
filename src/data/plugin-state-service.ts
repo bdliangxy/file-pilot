@@ -1,5 +1,5 @@
 import { DEFAULT_SETTINGS, type SettingData, MAX_PROJECT_NAME_LENGTH } from './setting-data';
-import { DEFAULT_PLUGIN_DATA, type PluginData } from './plugin-data';
+import { DEFAULT_PLUGIN_DATA, type GraphState, type PluginData } from './plugin-data';
 import { stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import type { FileScope, FileRecord } from '../core/file-interface';
@@ -136,6 +136,10 @@ export class PluginStateService {
 				data.pluginData.activeGraphName = null;
 			}
 
+			if (typeof data.pluginData.graphDirty !== 'boolean') {
+				data.pluginData.graphDirty = data.pluginData.activeGraphName !== null;
+			}
+
 			this.data = data;
 			return;
 		}
@@ -156,17 +160,40 @@ export class PluginStateService {
 		return this.getData().pluginData.activeGraphName;
 	}
 
-	async setActiveGraphName(name: string | null): Promise<void> {
+	getGraphState(): GraphState {
+		const { activeGraphName, graphDirty } = this.getData().pluginData;
+		return { activeGraphName, graphDirty };
+	}
+
+	async setGraphState(name: string | null, dirty: boolean): Promise<void> {
 		return this.enqueueRegularMutation(async () => {
 			const currentData = this.getData();
 
-			if (currentData.pluginData.activeGraphName === name) {
+			if (
+				currentData.pluginData.activeGraphName === name &&
+				currentData.pluginData.graphDirty === dirty
+			) {
 				return;
 			}
 
 			const nextData = structuredClone(currentData);
 
 			nextData.pluginData.activeGraphName = name;
+			nextData.pluginData.graphDirty = dirty;
+
+			await this.save(nextData);
+		});
+	}
+
+	async markGraphDirty(): Promise<void> {
+		return this.enqueueRegularMutation(async () => {
+			const currentData = this.getData();
+			if (currentData.pluginData.graphDirty) {
+				return;
+			}
+
+			const nextData = structuredClone(currentData);
+			nextData.pluginData.graphDirty = true;
 
 			await this.save(nextData);
 		});

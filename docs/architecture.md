@@ -54,7 +54,7 @@ flowchart TD
     Bar -->|"Open snapshot action dialogs"| ActionModal["FileGraphActionModal"]
     Bar -->|"Capture managed graph"| Graph
     Bar -->|"List, save, rename and delete snapshots"| Storage
-    Bar -->|"Read and update active graph name under operation lock"| State["PluginStateService"]
+    Bar -->|"Read and update graph state under operation lock"| State["PluginStateService"]
     Graph -->|"Build snapshots"| GraphData["FileGraphData"]
     Storage -->|"Validate snapshots"| GraphData
 
@@ -67,7 +67,7 @@ flowchart TD
     View["FilePilotView"] -->|"Show graph feedback"| GraphUtils
 
     Portal -->|"Build PortalTreeNode"| PortalTree["PortalTreeUtils"]
-    Graph -->|"Read settings and acquire edit lock"| State
+    Graph -->|"Read settings, acquire edit lock and mark graph dirty"| State
     Graph -->|"Collect parent-child relationships"| GraphUtils
     Graph -->|"Use PortalTreeNode"| PortalTree
     GraphUtils -->|"Traverse PortalTreeNode"| PortalTree

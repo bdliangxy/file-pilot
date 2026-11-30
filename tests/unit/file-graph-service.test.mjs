@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createJiti } from 'jiti';
+import { makePluginData } from '../factories/plugin-data.mjs';
 // Test-only YAML support is provided by the installed dependency tree.
 // eslint-disable-next-line import/no-extraneous-dependencies -- Test-only YAML parser is transitively installed.
 import YAML from 'yaml';
@@ -41,7 +42,7 @@ function makeFolder(id, path, extra = {}) {
     };
 }
 
-function createFixture({
+async function createFixture({
     records = [],
     projectName = 'Project',
     portalContent = '---\ntitle: Project\n---\n\n# Overview\n',
@@ -55,6 +56,7 @@ function createFixture({
     const entries = new Map();
     const writes = [];
     const linkCalls = [];
+    const dataWrites = [];
     const missing = new Set(missingPaths);
 
     function addFile(path, content) {
@@ -118,10 +120,12 @@ function createFixture({
             },
         },
     };
-    const stateService = new PluginStateService({
-        loadData: async () => assert.fail('Graph service must not load data'),
-        saveData: async () => assert.fail('Graph service must not save data'),
-    });
+    const adapter = {
+        loadData: async () => makePluginData({ activeGraphName: 'Saved' }),
+        saveData: async data => { dataWrites.push(structuredClone(data)); },
+    };
+    const stateService = new PluginStateService(adapter);
+    await stateService.load();
     stateService.getProjectName = () => projectName;
     stateService.getFileRecords = () => {
         throw new Error('Graph service must not reload FileRecords');
@@ -135,7 +139,7 @@ function createFixture({
         return info.exists ? YAML.parse(info.frontmatter) : {};
     }
 
-    return { app, service, tree, contents, entries, writes, linkCalls, properties, stateService };
+    return { app, service, tree, contents, entries, writes, linkCalls, properties, stateService, adapter, dataWrites };
 }
 
 test('writes the portal root and direct child relationships, including empty folders', async () => {
@@ -145,11 +149,13 @@ test('writes the portal root and direct child relationships, including empty fol
         makeFolder('empty', 'Empty'),
         makeFileRecord('readme', { path: 'README.md', shadowNotePath: 'ShadowNotes/readme.md' }),
     ];
-    const f = createFixture({ records });
+    const f = await createFixture({ records });
 
     const result = await f.service.syncLocationGraph(f.tree);
 
     assert.deepEqual(result, { updatedNoteCount: 5, unchangedNoteCount: 0 });
+    assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'Saved', graphDirty: true });
+    assert.equal(f.dataWrites.length, 1);
     assert.deepEqual(f.properties('Project.md')['file-pilot-links'], [
         '[[ShadowNotes/docs]]',
         '[[ShadowNotes/empty]]',
@@ -173,15 +179,19 @@ test('does not rewrite unchanged notes on repeated graph synchronization', async
         path: 'README.md',
         shadowNotePath: 'ShadowNotes/readme.md',
     });
-    const f = createFixture({ records: [record] });
+    const f = await createFixture({ records: [record] });
 
     await f.service.syncLocationGraph(f.tree);
     const firstWriteCount = f.writes.length;
+    await f.stateService.setGraphState('Saved', false);
+    const dataWriteCount = f.dataWrites.length;
     const original = new Map(f.contents);
     const second = await f.service.syncLocationGraph(f.tree);
 
     assert.deepEqual(second, { updatedNoteCount: 0, unchangedNoteCount: 2 });
     assert.equal(f.writes.length, firstWriteCount);
+    assert.equal(f.dataWrites.length, dataWriteCount);
+    assert.equal(f.stateService.getGraphState().graphDirty, false);
     assert.deepEqual(f.contents, original);
 });
 
@@ -191,7 +201,7 @@ test('replaces stale links after a physical folder relationship changes', async 
         path: 'Docs/report.pdf',
         shadowNotePath: 'ShadowNotes/report.md',
     });
-    const f = createFixture({ records: [folder, record] });
+    const f = await createFixture({ records: [folder, record] });
     await f.service.syncLocationGraph(f.tree);
 
     const moved = { ...record, path: 'report.pdf' };
@@ -211,7 +221,7 @@ test('missing Shadow Note throws before any properties are changed', async () =>
         path: 'report.pdf',
         shadowNotePath: 'ShadowNotes/report.md',
     });
-    const f = createFixture({
+    const f = await createFixture({
         records: [record],
         missingPaths: ['ShadowNotes/report.md'],
     });
@@ -227,7 +237,7 @@ test('missing Shadow Note throws before any properties are changed', async () =>
 });
 
 test('missing Portal Note throws a structured error', async () => {
-    const f = createFixture({ missingPaths: ['Project.md'] });
+    const f = await createFixture({ missingPaths: ['Project.md'] });
     await assert.rejects(
         f.service.syncLocationGraph(f.tree),
         error => error instanceof FilePilotError
@@ -237,7 +247,7 @@ test('missing Portal Note throws a structured error', async () => {
 });
 
 test('invalid Portal Note YAML rejects with FilePilotError', async () => {
-    const f = createFixture({
+    const f = await createFixture({
         portalContent: '---\nvalue: [\n---\n\n# Overview\n',
     });
     await assert.rejects(
@@ -249,7 +259,7 @@ test('invalid Portal Note YAML rejects with FilePilotError', async () => {
 });
 
 test('a scalar frontmatter value is rejected instead of replacing it', async () => {
-    const f = createFixture({ portalContent: '---\nhello\n---\n' });
+    const f = await createFixture({ portalContent: '---\nhello\n---\n' });
     await assert.rejects(
         f.service.syncLocationGraph(f.tree),
         error => error instanceof FilePilotError
@@ -258,14 +268,14 @@ test('a scalar frontmatter value is rejected instead of replacing it', async () 
 });
 
 test('graph synchronization of an empty tree writes an empty root links property', async () => {
-    const f = createFixture();
+    const f = await createFixture();
     const result = await f.service.syncLocationGraph(f.tree);
     assert.deepEqual(result, { updatedNoteCount: 1, unchangedNoteCount: 0 });
     assert.deepEqual(f.properties('Project.md')['file-pilot-links'], []);
 });
 
-test('queries native incoming and outgoing connections with independent link sources', () => {
-    const f = createFixture({
+test('queries native incoming and outgoing connections with independent link sources', async () => {
+    const f = await createFixture({
         extraFiles: {
             'A.md': '', 'B.md': '', 'C.md': '', 'D.md': '', 'image.png': '',
         },
@@ -313,8 +323,8 @@ test('queries native incoming and outgoing connections with independent link sou
     assert.deepEqual(f.writes, []);
 });
 
-test('recognizes scalar property keys and falls back to read-only for unknown sources', () => {
-    const f = createFixture({
+test('recognizes scalar property keys and falls back to read-only for unknown sources', async () => {
+    const f = await createFixture({
         extraFiles: { 'A.md': '', 'B.md': '', 'C.md': '' },
         resolvedLinks: { 'Project.md': { 'A.md': 1, 'B.md': 1 } },
         caches: {
@@ -331,7 +341,7 @@ test('recognizes scalar property keys and falls back to read-only for unknown so
 });
 
 test('adds a managed link to an ordinary note without changing its existing body or properties', async () => {
-    const f = createFixture({
+    const f = await createFixture({
         extraFiles: {
             'A.md': '---\ntags: [keep]\nrelated: "[[Project]]"\n---\nSee [[Project]].\n',
         },
@@ -360,7 +370,7 @@ test('deduplicates and removes aliases and heading links while preserving unreso
         '[[Project]]', '[[Project | Alias ]]', '[[Project#Intro]]',
         '[[Missing]]', 'plain text', '[[Other]]',
     ];
-    const f = createFixture({
+    const f = await createFixture({
         portalContent: '# Project\n',
         extraFiles: {
             'A.md': `---\n${stringifyYaml({ 'file-pilot-links': links })}---\nSee [[Project]].\n`,
@@ -377,7 +387,7 @@ test('deduplicates and removes aliases and heading links while preserving unreso
 });
 
 test('creates frontmatter on a note without existing properties', async () => {
-    const f = createFixture({ extraFiles: { 'A.md': '# Body\n' } });
+    const f = await createFixture({ extraFiles: { 'A.md': '# Body\n' } });
     assert.equal(await f.service.setNodeConnection(
         f.entries.get('A.md'), f.entries.get('Project.md'), true,
     ), true);
@@ -386,7 +396,7 @@ test('creates frontmatter on a note without existing properties', async () => {
 });
 
 test('rejects new self-links but allows removal of an existing self-link', async () => {
-    const f = createFixture({
+    const f = await createFixture({
         portalContent: '---\nfile-pilot-links: ["[[Project]]"]\n---\n',
     });
     const note = f.entries.get('Project.md');
@@ -399,7 +409,7 @@ test('rejects new self-links but allows removal of an existing self-link', async
 });
 
 test('requires Markdown sources and new targets but allows deletion of existing attachment links', async () => {
-    const f = createFixture({
+    const f = await createFixture({
         portalContent: '---\nfile-pilot-links: ["[[image.png]]"]\n---\n',
         extraFiles: { 'image.png': '' },
     });
@@ -418,7 +428,7 @@ test('requires Markdown sources and new targets but allows deletion of existing 
 });
 
 test('rejects missing or replaced endpoints before writing', async () => {
-    const f = createFixture({ extraFiles: { 'A.md': '' } });
+    const f = await createFixture({ extraFiles: { 'A.md': '' } });
     const source = f.entries.get('A.md');
     const target = f.entries.get('Project.md');
     f.entries.delete(target.path);
@@ -433,7 +443,7 @@ test('rejects missing or replaced endpoints before writing', async () => {
 });
 
 test('checks endpoint existence again during the frontmatter update', async () => {
-    const f = createFixture({ extraFiles: { 'A.md': '' } });
+    const f = await createFixture({ extraFiles: { 'A.md': '' } });
     const source = f.entries.get('A.md');
     const target = f.entries.get('Project.md');
     const process = f.app.fileManager.processFrontMatter;
@@ -455,7 +465,7 @@ test('rejects malformed frontmatter and non-string managed property values witho
         '---\nfile-pilot-links: invalid\n---\n',
         '---\nfile-pilot-links: [42]\n---\n',
     ]) {
-        const f = createFixture({ extraFiles: { 'A.md': content } });
+        const f = await createFixture({ extraFiles: { 'A.md': content } });
         await assert.rejects(f.service.setNodeConnection(
             f.entries.get('A.md'), f.entries.get('Project.md'), true,
         ), { code: 'FILE_GRAPH_FRONTMATTER_INVALID' });
@@ -465,7 +475,7 @@ test('rejects malformed frontmatter and non-string managed property values witho
 });
 
 test('rejects competing operations before reading or writing a managed link', async () => {
-    const f = createFixture({ extraFiles: { 'A.md': '' } });
+    const f = await createFixture({ extraFiles: { 'A.md': '' } });
     const source = f.entries.get('A.md');
     const target = f.entries.get('Project.md');
     const originalRead = f.app.vault.read;
@@ -488,7 +498,7 @@ test('rejects competing operations before reading or writing a managed link', as
 });
 
 test('holds the edit lock through Frontmatter persistence and releases it on failure', async () => {
-    const f = createFixture({ extraFiles: { 'A.md': '' } });
+    const f = await createFixture({ extraFiles: { 'A.md': '' } });
     const source = f.entries.get('A.md');
     const target = f.entries.get('Project.md');
     const process = f.app.fileManager.processFrontMatter;
@@ -498,6 +508,8 @@ test('holds the edit lock through Frontmatter persistence and releases it on fai
     const pending = new Promise(resolve => { release = resolve; });
     const started = new Promise(resolve => { markStarted = resolve; });
     f.app.fileManager.processFrontMatter = async () => {
+        assert.equal(f.dataWrites.length, 1);
+        assert.equal(f.dataWrites[0].pluginData.graphDirty, true);
         markStarted();
         await pending;
         throw failure;
@@ -522,14 +534,16 @@ test('holds the edit lock through Frontmatter persistence and releases it on fai
         await rejected;
     }
     assert.equal(f.stateService.activeOperation, null);
+    assert.equal(f.stateService.getGraphState().graphDirty, true);
     f.app.fileManager.processFrontMatter = process;
     assert.equal(await f.service.setNodeConnection(source, target, true), true);
+    assert.equal(f.dataWrites.length, 1);
     assert.deepEqual(f.writes, ['A.md']);
     assert.equal(f.stateService.activeOperation, null);
 });
 
 test('revalidates the latest managed property inside processFrontMatter', async () => {
-    const f = createFixture({ extraFiles: { 'A.md': '' } });
+    const f = await createFixture({ extraFiles: { 'A.md': '' } });
     const source = f.entries.get('A.md');
     const target = f.entries.get('Project.md');
     const process = f.app.fileManager.processFrontMatter;
@@ -544,7 +558,7 @@ test('revalidates the latest managed property inside processFrontMatter', async 
 });
 
 test('captures only managed Markdown relationships with both node identities', async () => {
-    const f = createFixture({
+    const f = await createFixture({
         portalContent: [
             '---',
             'file-pilot-links:',
@@ -588,7 +602,7 @@ test('captures only managed Markdown relationships with both node identities', a
 });
 
 test('captures an empty graph when no managed relationship resolves', async () => {
-    const f = createFixture({
+    const f = await createFixture({
         portalContent: '---\nfile-pilot-links: ["[[Missing]]"]\n---\n[[A]]',
         extraFiles: { 'A.md': '---\nfile-id: "Ab7Xc9Km2LdQ"\n---\n' },
     });
@@ -598,7 +612,7 @@ test('captures an empty graph when no managed relationship resolves', async () =
 });
 
 test('captures reciprocal links and preserves duplicate file IDs', async () => {
-    const f = createFixture({
+    const f = await createFixture({
         extraFiles: {
             'A.md': '---\nfile-id: "Ab7Xc9Km2LdQ"\nfile-pilot-links: ["[[B]]"]\n---\n',
             'B.md': '---\nfile-id: "Ab7Xc9Km2LdQ"\nfile-pilot-links: ["[[A]]"]\n---\n',
@@ -615,7 +629,7 @@ test('captures reciprocal links and preserves duplicate file IDs', async () => {
 });
 
 test('captures the location graph including an empty folder', async () => {
-    const f = createFixture({
+    const f = await createFixture({
         records: [makeFolder('empty', 'Empty')],
     });
     await f.service.syncLocationGraph(f.tree);
@@ -636,7 +650,7 @@ test('rejects invalid frontmatter during graph capture without writing', async (
         '---\nfile-pilot-links: invalid\n---\n',
         '---\nfile-pilot-links: [42]\n---\n',
     ]) {
-        const f = createFixture({ extraFiles: { 'A.md': content } });
+        const f = await createFixture({ extraFiles: { 'A.md': content } });
         await assert.rejects(f.service.captureGraph(), {
             code: 'FILE_GRAPH_FRONTMATTER_INVALID',
         });
@@ -645,7 +659,7 @@ test('rejects invalid frontmatter during graph capture without writing', async (
 });
 
 test('captures graph relations under the calling save lock without nested acquisition', async () => {
-    const f = createFixture();
+    const f = await createFixture();
     const read = f.app.vault.read;
     let reads = 0;
     f.app.vault.read = async file => {
@@ -662,4 +676,70 @@ test('captures graph relations under the calling save lock without nested acquis
     assert.equal(reads, 1);
     assert.deepEqual(f.writes, []);
     assert.equal(f.stateService.activeOperation, null);
+});
+
+test('marks additions and removals dirty before writing, but leaves no-op edits clean', async () => {
+    const f = await createFixture({ extraFiles: { 'A.md': '' } });
+    const source = f.entries.get('A.md');
+    const target = f.entries.get('Project.md');
+    const process = f.app.fileManager.processFrontMatter;
+    f.app.fileManager.processFrontMatter = async (file, callback) => {
+        assert.equal(f.stateService.activeOperation, 'edit');
+        assert.equal(f.stateService.getGraphState().graphDirty, true);
+        assert.equal(f.dataWrites.at(-1).pluginData.graphDirty, true);
+        return process(file, callback);
+    };
+    assert.equal(await f.service.setNodeConnection(source, target, false), false);
+    assert.equal(f.dataWrites.length, 0);
+    assert.equal(await f.service.setNodeConnection(source, target, true), true);
+    assert.equal(f.dataWrites.length, 1);
+    await f.stateService.setGraphState('Saved', false);
+    assert.equal(await f.service.setNodeConnection(source, target, true), false);
+    assert.equal(f.stateService.getGraphState().graphDirty, false);
+    assert.equal(f.dataWrites.length, 2);
+    assert.equal(await f.service.setNodeConnection(source, target, false), true);
+    assert.equal(f.dataWrites.length, 3);
+    assert.equal(f.stateService.getGraphState().graphDirty, true);
+    assert.equal(f.writes.length, 2);
+});
+
+test('does not write graph relations if dirty flag persistence fails', async () => {
+    const f = await createFixture({ extraFiles: { 'A.md': '' } });
+    const failure = new Error('dirty persistence failed');
+    f.adapter.saveData = async () => { throw failure; };
+    const original = new Map(f.contents);
+    await assert.rejects(f.service.setNodeConnection(
+        f.entries.get('A.md'), f.entries.get('Project.md'), true,
+    ), error => error === failure);
+    await assert.rejects(
+        f.stateService.runExclusive('sync', () => f.service.syncLocationGraph(f.tree)),
+        error => error === failure,
+    );
+    assert.equal(f.stateService.activeOperation, null);
+    assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'Saved', graphDirty: false });
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.contents, original);
+});
+
+test('retains the persisted dirty flag when a later synchronization write fails', async () => {
+    const f = await createFixture({
+        records: [makeFileRecord('report', { path: 'report.pdf', shadowNotePath: 'ShadowNotes/report.md' })],
+    });
+    const process = f.app.fileManager.processFrontMatter;
+    const failure = new Error('second write failed');
+    f.app.fileManager.processFrontMatter = async (file, callback) => {
+        assert.equal(f.stateService.activeOperation, 'sync');
+        assert.equal(f.stateService.getGraphState().graphDirty, true);
+        assert.equal(f.dataWrites.length, 1);
+        if (f.writes.length === 1) throw failure;
+        return process(file, callback);
+    };
+    await assert.rejects(
+        f.stateService.runExclusive('sync', () => f.service.syncLocationGraph(f.tree)),
+        error => error === failure,
+    );
+    assert.deepEqual(f.writes, ['Project.md']);
+    assert.equal(f.stateService.activeOperation, null);
+    assert.equal(f.stateService.getGraphState().graphDirty, true);
+    assert.equal(f.dataWrites.length, 1);
 });

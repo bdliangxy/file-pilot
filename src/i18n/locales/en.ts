@@ -180,7 +180,7 @@ export const en = {
 	graphNameExists: 'A graph with this name already exists',
 	graphOperationFailed: 'Graph operation failed: {error}',
 	graphStateUpdateFailed:
-		'{message}, but failed to update the active graph name.',
+		'{message}, but failed to update the graph state.',
 	graphActionAlreadyOpen:
 		'Another graph action dialog is already open.',
 	graphActiveNameChanged:

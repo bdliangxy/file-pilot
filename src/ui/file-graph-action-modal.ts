@@ -161,6 +161,11 @@ export class FileGraphActionModal extends Modal {
 			return;
 		}
 
+		if (this.action.kind === 'rename' && name === this.action.name) {
+			this.close();
+			return;
+		}
+
 		this.busy = true;
 		fields.disabled = true;
 
