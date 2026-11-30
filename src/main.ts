@@ -393,9 +393,7 @@ export default class FilePilotPlugin extends Plugin {
 			);
 		}
 
-		this.stateService.beginClearing();
-
-		try {
+		await this.stateService.runExclusive('clear', async () => {
 			// Finish all previously accepted data mutations.
 			await this.stateService.waitForPendingMutations();
 
@@ -420,9 +418,7 @@ export default class FilePilotPlugin extends Plugin {
 			this.applyShadowNotesVisibility();
 
 			this.fileGraphStatusBars?.refresh();
-		} finally {
-			this.stateService.endClearing();
-		}
+		});
 	}
 
 	async executeFileItemAction(

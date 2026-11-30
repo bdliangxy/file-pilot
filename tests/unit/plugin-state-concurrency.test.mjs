@@ -149,33 +149,36 @@ test('clearing blocks new regular writes, drains accepted work, and permits rese
     const accepted = ctx.service.addFileRecords([record]);
     await ctx.started.promise;
 
-    ctx.service.beginClearing();
-    assert.equal(ctx.service.isClearingData, true);
-    assert.throws(
-        () => ctx.service.beginClearing(),
-        { code: 'CLEAR_IN_PROGRESS' },
-    );
+    await ctx.service.runExclusive('clear', async () => {
+        assert.equal(ctx.service.isClearingData, true);
+        assert.equal(ctx.service.activeOperation, 'clear');
+        assert.equal(ctx.service.isOperationInProgress, true);
+        await assert.rejects(
+            ctx.service.runExclusive('clear', async () => {
+                assert.fail('Conflicting clear must not execute');
+            }),
+            { code: 'CLEAR_IN_PROGRESS' },
+        );
 
-    const isClearError = { code: 'CLEAR_IN_PROGRESS' };
-    await assert.rejects(
-        ctx.service.addFileRecords([makeFileRecord('Blocked00001', { path: 'blocked.pdf' })]),
-        isClearError,
-    );
-    await assert.rejects(ctx.service.removeFileRecord(record.id), isClearError);
-    await assert.rejects(ctx.service.clearPreviousProjectName(), isClearError);
-    await assert.rejects(
-        ctx.service.updateSettings({ ignorePatterns: ['blocked/'] }),
-        isClearError,
-    );
+        const isClearError = { code: 'CLEAR_IN_PROGRESS' };
+        await assert.rejects(
+            ctx.service.addFileRecords([makeFileRecord('Blocked00001', { path: 'blocked.pdf' })]),
+            isClearError,
+        );
+        await assert.rejects(ctx.service.removeFileRecord(record.id), isClearError);
+        await assert.rejects(ctx.service.clearPreviousProjectName(), isClearError);
+        await assert.rejects(
+            ctx.service.updateSettings({ ignorePatterns: ['blocked/'] }),
+            isClearError,
+        );
 
-    let drained = false;
-    const waiting = ctx.service.waitForPendingMutations().then(() => {
-        drained = true;
-    });
-    await Promise.resolve();
-    assert.equal(drained, false);
+        let drained = false;
+        const waiting = ctx.service.waitForPendingMutations().then(() => {
+            drained = true;
+        });
+        await Promise.resolve();
+        assert.equal(drained, false);
 
-    try {
         ctx.release.resolve();
         await accepted;
         await waiting;
@@ -188,11 +191,11 @@ test('clearing blocks new regular writes, drains accepted work, and permits rese
         assert.equal(ctx.saved.length, 2);
         assert.deepEqual(ctx.saved[0].pluginData.fileRecords, [record]);
         assert.deepEqual(ctx.saved[1].pluginData.fileRecords, []);
-    } finally {
-        ctx.service.endClearing();
-    }
+    });
 
     assert.equal(ctx.service.isClearingData, false);
+    assert.equal(ctx.service.activeOperation, null);
+    assert.equal(ctx.service.isOperationInProgress, false);
     await ctx.service.addFileRecords([record]);
     assert.equal(ctx.service.getFileRecordCount(), 1);
 });
@@ -216,13 +219,86 @@ test('reset is denied outside a clear operation and works after a failed write',
         /Transient failure/,
     );
 
-    service.beginClearing();
-    try {
+    await service.runExclusive('clear', async () => {
         await service.waitForPendingMutations();
         await service.resetAllData();
         assert.equal(service.getFileRecordCount(), 0);
-    } finally {
-        service.endClearing();
-    }
+    });
     assert.equal(service.isClearingData, false);
+});
+
+test('exclusive operations reject every competing operation until the owner completes', async (t) => {
+    const ctx = blockedFirstSave();
+    await ctx.service.load();
+    const operations = ['sync', 'clear', 'settings', 'portal', 'save', 'switch', 'rename', 'delete', 'create', 'edit'];
+    for (const owner of operations) {
+        const release = deferred();
+        t.after(() => release.resolve());
+        const running = ctx.service.runExclusive(owner, async () => {
+            await release.promise;
+            return owner;
+        });
+        try {
+            assert.equal(ctx.service.activeOperation, owner);
+            assert.equal(ctx.service.isOperationInProgress, true);
+            assert.equal(ctx.service.isClearingData, owner === 'clear');
+            for (const contender of operations) {
+                await assert.rejects(
+                    ctx.service.runExclusive(contender, async () => {
+                        assert.fail('Conflicting operation must not execute');
+                    }),
+                    { code: owner === 'clear' ? 'CLEAR_IN_PROGRESS' : 'PLUGIN_OPERATION_IN_PROGRESS' },
+                );
+                assert.equal(ctx.service.activeOperation, owner);
+            }
+        } finally {
+            release.resolve();
+            assert.equal(await running, owner);
+        }
+        assert.equal(ctx.service.activeOperation, null);
+        assert.equal(ctx.service.isOperationInProgress, false);
+    }
+});
+
+test('exclusive operation releases its lock after synchronous and asynchronous failures', async () => {
+    const ctx = blockedFirstSave();
+    const failure = new Error('Operation failed');
+
+    await assert.rejects(ctx.service.runExclusive('clear', () => {
+        throw failure;
+    }), error => error === failure);
+    assert.equal(ctx.service.activeOperation, null);
+    assert.equal(ctx.service.isClearingData, false);
+
+    await assert.rejects(ctx.service.runExclusive('save', async () => {
+        await Promise.resolve();
+        throw failure;
+    }), error => error === failure);
+    assert.equal(ctx.service.activeOperation, null);
+    assert.equal(ctx.service.isOperationInProgress, false);
+    assert.equal(await ctx.service.runExclusive('edit', async () => 42), 42);
+});
+
+test('non-clear operation permits regular data mutations but not a data reset', async (t) => {
+    const ctx = blockedFirstSave();
+    t.after(() => ctx.release.resolve());
+    await ctx.service.load();
+    const record = makeFileRecord('Accepted0001', { path: 'docs/accepted.pdf' });
+    const running = ctx.service.runExclusive('sync', async () => {
+        await assert.rejects(ctx.service.resetAllData(), /active clearing operation/);
+        await ctx.service.addFileRecords([record]);
+        await ctx.service.updateSettings({ ignorePatterns: ['*.log'] });
+    });
+    try {
+        await ctx.started.promise;
+        assert.equal(ctx.service.activeOperation, 'sync');
+        assert.equal(ctx.service.isClearingData, false);
+    } finally {
+        ctx.release.resolve();
+        await running;
+    }
+    assert.deepEqual(ctx.service.getFileRecords(), [record]);
+    assert.deepEqual(ctx.service.getIgnorePatterns(), ['*.log']);
+    assert.equal(ctx.maxActiveWrites, 1);
+    assert.equal(ctx.service.activeOperation, null);
 });

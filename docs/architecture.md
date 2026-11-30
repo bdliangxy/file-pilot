@@ -12,7 +12,7 @@ flowchart TD
     Settings -->|"Edit rules"| IgnoreSection["IgnoreRulesSettingSection"]
     IgnoreSection -->|"Read rules"| State
 
-    Main -->|"Read and save data"| State
+    Main -->|"Read and save data; coordinate clearing"| State
     Main -->|"Run sync"| Sync["FileSyncService"]
     Main -->|"Execute file actions"| Action["FileActionService"]
     Sync -->|"Scan"| Scanner["FileScanner"]

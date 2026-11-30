@@ -33,26 +33,56 @@ export interface SettingsUpdateResult {
 	errors: Partial<Record<keyof SettingsChanges, Error>>;
 }
 
+export type PluginOperation =
+	| 'sync'
+	| 'clear'
+	| 'settings'
+	| 'portal'
+	| 'save'
+	| 'switch'
+	| 'rename'
+	| 'delete'
+	| 'create'
+	| 'edit';
+
 export class PluginStateService {
 	private data: Data | null = null;
-	private clearInProgress = false;
+	private currentOperation: PluginOperation | null = null;
 	private mutationQueue: Promise<void> = Promise.resolve();
 	constructor(private readonly dataAdapter: DataAdapter) { }
-	get isClearingData(): boolean {
-		return this.clearInProgress;
+	get activeOperation(): PluginOperation | null {
+		return this.currentOperation;
 	}
-	beginClearing(): void {
-		if (this.clearInProgress) {
+
+	get isOperationInProgress(): boolean {
+		return this.currentOperation !== null;
+	}
+
+	get isClearingData(): boolean {
+		return this.currentOperation === 'clear';
+	}
+
+	// Acquire the operation lock before the first await and release it on completion.
+	async runExclusive<T>(
+		operation: PluginOperation,
+		action: () => Promise<T>,
+	): Promise<T> {
+		if (this.currentOperation !== null) {
 			throw new FilePilotError(
-				'CLEAR_IN_PROGRESS',
-				'Data clearing already in progress',
+				this.isClearingData
+					? 'CLEAR_IN_PROGRESS'
+					: 'PLUGIN_OPERATION_IN_PROGRESS',
+				`Cannot execute ${operation} while ${this.currentOperation} is in progress`,
 			);
 		}
 
-		this.clearInProgress = true;
-	}
-	endClearing(): void {
-		this.clearInProgress = false;
+		this.currentOperation = operation;
+
+		try {
+			return await action();
+		} finally {
+			this.currentOperation = null;
+		}
 	}
 	// Responsible for serializing data modifications;
 	// new tasks are always queued after the previous task.
@@ -74,7 +104,7 @@ export class PluginStateService {
 	private enqueueRegularMutation<T>(
 		operation: () => Promise<T>,
 	): Promise<T> {
-		if (this.clearInProgress) {
+		if (this.isClearingData) {
 			return Promise.reject(
 				new FilePilotError(
 					'CLEAR_IN_PROGRESS',
@@ -420,7 +450,7 @@ export class PluginStateService {
 	}
 
 	async resetAllData(): Promise<void> {
-		if (!this.clearInProgress) {
+		if (!this.isClearingData) {
 			throw new Error(
 				'Data reset requires an active clearing operation',
 			);

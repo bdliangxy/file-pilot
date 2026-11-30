@@ -728,15 +728,12 @@ test('rejects active graph changes during clearing and resets the active name', 
         PluginStateService, makePluginData({ activeGraphName: 'Original' }),
     );
     await service.load();
-    service.beginClearing();
-    try {
+    await service.runExclusive('clear', async () => {
         await assert.rejects(service.setActiveGraphName('New'), { code: 'CLEAR_IN_PROGRESS' });
         assert.equal(service.getActiveGraphName(), 'Original');
         assert.equal(savedData.length, 0);
         await service.resetAllData();
         assert.equal(service.getActiveGraphName(), null);
         assert.equal(savedData.at(-1).pluginData.activeGraphName, null);
-    } finally {
-        service.endClearing();
-    }
+    });
 });

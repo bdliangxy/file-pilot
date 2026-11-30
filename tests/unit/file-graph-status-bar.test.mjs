@@ -328,17 +328,14 @@ test('rejects graph action dialogs during data clearing', async t => {
     const { bars, leaves, app, state } = await setup(t, {
         names: ['Active'], activeName: 'Active',
     });
-    state.beginClearing();
-    try {
+    await state.runExclusive('clear', async () => {
         button(leaves[0].view.containerEl, en.graphSave).click();
         assert.equal(app.openModals.size, 0);
         assert.equal(Notice.messages.at(-1), en.clearInProgress);
         await menuAction(leaves[1], 'Active', en.graphDelete);
         assert.equal(app.openModals.size, 0);
         assert.equal(bars.isOperationInProgress, false);
-    } finally {
-        state.endClearing();
-    }
+    });
     button(leaves[0].view.containerEl, en.graphSave).click();
     assert.ok(currentModal(app));
 });
