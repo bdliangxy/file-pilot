@@ -713,7 +713,7 @@ test('initializes graph storage in the plugin directory without changing plugin 
     assert.deepEqual(JSON.parse(await readFile(graphPath, 'utf8')), snapshot);
 });
 
-test('clearUserData rejects an open graph action and succeeds after it closes', async t => {
+test('clearUserData permits an idle graph action dialog but rejects running graph operations', async t => {
     const record = makeFileRecord(ID_A);
     const { plugin, app } = await setup(t, { records: [record] });
     const container = new FakeElement();
@@ -734,14 +734,19 @@ test('clearUserData rejects an open graph action and succeeds after it closes', 
     save.click();
     assert.equal(app.openModals.size, 1);
 
-    await assert.rejects(plugin.clearUserData(), {
-        code: 'FILE_GRAPH_OPERATION_IN_PROGRESS',
-    });
-    assert.equal(plugin.stateService.isClearingData, false);
-    assert.deepEqual(plugin.stateService.getFileRecords(), [record]);
-
-    [...app.openModals][0].close();
+    assert.equal(plugin.stateService.activeOperation, null);
+    for (const operation of ['save', 'rename', 'delete', 'edit']) {
+        await plugin.stateService.runExclusive(operation, async () => {
+            await assert.rejects(plugin.clearUserData(), {
+                code: 'PLUGIN_OPERATION_IN_PROGRESS',
+            });
+            assert.equal(plugin.stateService.activeOperation, operation);
+            assert.deepEqual(plugin.stateService.getFileRecords(), [record]);
+        });
+    }
     await plugin.clearUserData();
     assert.deepEqual(plugin.stateService.getFileRecords(), []);
-    assert.equal(plugin.stateService.isClearingData, false);
+    assert.equal(plugin.stateService.activeOperation, null);
+    assert.equal(app.openModals.size, 1);
+    [...app.openModals][0].close();
 });

@@ -182,5 +182,7 @@ export const en = {
 	graphStateUpdateFailed:
 		'{message}, but failed to update the active graph name.',
 	graphActionAlreadyOpen:
-		'Another graph operation is already open or running.',
+		'Another graph action dialog is already open.',
+	graphActiveNameChanged:
+		'The active graph has changed. Close this dialog and reopen it before overwriting.',
 } as const;

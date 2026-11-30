@@ -49,12 +49,12 @@ flowchart TD
     Main -->|"Initialize graph storage"| Storage["FileGraphStorage"]
     Main -->|"Register relation editor"| GraphMenu["ObsidianUI"]
     GraphMenu -->|"Open relation editor"| Modal["FileGraphRelationModal"]
-    Main -->|"Manage and refresh graph toolbars; check operation state"| Bars["FileGraphStatusBars"]
+    Main -->|"Manage and refresh graph toolbars"| Bars["FileGraphStatusBars"]
     Bars -->|"Create and manage per-view toolbars"| Bar["FileGraphStatusBar"]
     Bar -->|"Open snapshot action dialogs"| ActionModal["FileGraphActionModal"]
     Bar -->|"Capture managed graph"| Graph
     Bar -->|"List, save, rename and delete snapshots"| Storage
-    Bar -->|"Read and update active graph name"| State["PluginStateService"]
+    Bar -->|"Read and update active graph name under operation lock"| State["PluginStateService"]
     Graph -->|"Build snapshots"| GraphData["FileGraphData"]
     Storage -->|"Validate snapshots"| GraphData
 
@@ -67,7 +67,7 @@ flowchart TD
     View["FilePilotView"] -->|"Show graph feedback"| GraphUtils
 
     Portal -->|"Build PortalTreeNode"| PortalTree["PortalTreeUtils"]
-    Graph -->|"Read settings and clearing state"| State
+    Graph -->|"Read settings and acquire edit lock"| State
     Graph -->|"Collect parent-child relationships"| GraphUtils
     Graph -->|"Use PortalTreeNode"| PortalTree
     GraphUtils -->|"Traverse PortalTreeNode"| PortalTree

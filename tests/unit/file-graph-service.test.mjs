@@ -29,6 +29,7 @@ const { buildPortalTree } = await jiti.import(
     '../../src/utils/portal-tree-utils.ts',
 );
 const { FilePilotError } = await jiti.import('../../src/error.ts');
+const { PluginStateService } = await jiti.import('../../src/data/plugin-state-service.ts');
 
 function makeFolder(id, path, extra = {}) {
     return {
@@ -46,7 +47,6 @@ function createFixture({
     portalContent = '---\ntitle: Project\n---\n\n# Overview\n',
     missingPaths = [],
     noteContents = {},
-    clearing = false,
     extraFiles = {},
     resolvedLinks = {},
     caches = {},
@@ -118,12 +118,13 @@ function createFixture({
             },
         },
     };
-    const stateService = {
-        isClearingData: clearing,
-        getProjectName: () => projectName,
-        getFileRecords() {
-            throw new Error('Graph service must not reload FileRecords');
-        },
+    const stateService = new PluginStateService({
+        loadData: async () => assert.fail('Graph service must not load data'),
+        saveData: async () => assert.fail('Graph service must not save data'),
+    });
+    stateService.getProjectName = () => projectName;
+    stateService.getFileRecords = () => {
+        throw new Error('Graph service must not reload FileRecords');
     };
     const service = new FileGraphService(app, stateService);
     const tree = buildPortalTree(records, projectName);
@@ -463,23 +464,68 @@ test('rejects malformed frontmatter and non-string managed property values witho
     }
 });
 
-test('checks clearing state before and during a managed link update', async () => {
-    const f = createFixture({ extraFiles: { 'A.md': '' }, clearing: true });
+test('rejects competing operations before reading or writing a managed link', async () => {
+    const f = createFixture({ extraFiles: { 'A.md': '' } });
     const source = f.entries.get('A.md');
     const target = f.entries.get('Project.md');
-    await assert.rejects(f.service.setNodeConnection(source, target, true), {
-        code: 'CLEAR_IN_PROGRESS',
-    });
-    f.stateService.isClearingData = false;
-    const process = f.app.fileManager.processFrontMatter;
-    f.app.fileManager.processFrontMatter = (file, callback) => {
-        f.stateService.isClearingData = true;
-        return process(file, callback);
+    const originalRead = f.app.vault.read;
+    let reads = 0;
+    f.app.vault.read = async file => {
+        reads++;
+        return originalRead(file);
     };
-    await assert.rejects(f.service.setNodeConnection(source, target, true), {
-        code: 'CLEAR_IN_PROGRESS',
-    });
+    for (const operation of ['clear', 'sync', 'settings', 'portal', 'save', 'rename', 'delete', 'edit']) {
+        await f.stateService.runExclusive(operation, async () => {
+            await assert.rejects(f.service.setNodeConnection(source, target, true), {
+                code: operation === 'clear' ? 'CLEAR_IN_PROGRESS' : 'PLUGIN_OPERATION_IN_PROGRESS',
+            });
+            assert.equal(f.stateService.activeOperation, operation);
+        });
+    }
+    assert.equal(reads, 0);
     assert.deepEqual(f.writes, []);
+    assert.equal(f.stateService.activeOperation, null);
+});
+
+test('holds the edit lock through Frontmatter persistence and releases it on failure', async () => {
+    const f = createFixture({ extraFiles: { 'A.md': '' } });
+    const source = f.entries.get('A.md');
+    const target = f.entries.get('Project.md');
+    const process = f.app.fileManager.processFrontMatter;
+    const failure = new Error('write failed');
+    let release;
+    let markStarted;
+    const pending = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { markStarted = resolve; });
+    f.app.fileManager.processFrontMatter = async () => {
+        markStarted();
+        await pending;
+        throw failure;
+    };
+    const running = f.service.setNodeConnection(source, target, true);
+    const rejected = assert.rejects(running, error => error === failure);
+    try {
+        await started;
+        assert.equal(f.stateService.activeOperation, 'edit');
+        await assert.rejects(f.service.setNodeConnection(source, target, true), {
+            code: 'PLUGIN_OPERATION_IN_PROGRESS',
+        });
+        for (const operation of ['clear', 'sync', 'settings', 'portal', 'save', 'rename', 'delete']) {
+            await assert.rejects(
+                f.stateService.runExclusive(operation, async () => assert.fail('Conflicting action ran')),
+                { code: 'PLUGIN_OPERATION_IN_PROGRESS' },
+            );
+        }
+        assert.deepEqual(f.writes, []);
+    } finally {
+        release();
+        await rejected;
+    }
+    assert.equal(f.stateService.activeOperation, null);
+    f.app.fileManager.processFrontMatter = process;
+    assert.equal(await f.service.setNodeConnection(source, target, true), true);
+    assert.deepEqual(f.writes, ['A.md']);
+    assert.equal(f.stateService.activeOperation, null);
 });
 
 test('revalidates the latest managed property inside processFrontMatter', async () => {
@@ -598,21 +644,22 @@ test('rejects invalid frontmatter during graph capture without writing', async (
     }
 });
 
-test('checks clearing state before and during graph capture', async () => {
-    const f = createFixture({ clearing: true });
-    await assert.rejects(f.service.captureGraph(), {
-        code: 'CLEAR_IN_PROGRESS',
-    });
-
-    f.stateService.isClearingData = false;
+test('captures graph relations under the calling save lock without nested acquisition', async () => {
+    const f = createFixture();
     const read = f.app.vault.read;
+    let reads = 0;
     f.app.vault.read = async file => {
-        const content = await read(file);
-        f.stateService.isClearingData = true;
-        return content;
+        reads++;
+        assert.equal(f.stateService.activeOperation, 'save');
+        await assert.rejects(
+            f.stateService.runExclusive('clear', async () => assert.fail('Clearing must not run')),
+            { code: 'PLUGIN_OPERATION_IN_PROGRESS' },
+        );
+        return read(file);
     };
-    await assert.rejects(f.service.captureGraph(), {
-        code: 'CLEAR_IN_PROGRESS',
-    });
+    const result = await f.stateService.runExclusive('save', () => f.service.captureGraph());
+    assert.deepEqual(result, { version: 1, nodes: [], relations: {} });
+    assert.equal(reads, 1);
     assert.deepEqual(f.writes, []);
+    assert.equal(f.stateService.activeOperation, null);
 });

@@ -183,6 +183,10 @@ export function showFileGraphFeedback(
 			new Notice(t('clearInProgress'));
 			return;
 
+		case 'PLUGIN_OPERATION_IN_PROGRESS':
+			new Notice(t('pluginOperationInProgress'));
+			return;
+
 		case 'FILE_GRAPH_SELF_LINK':
 			new Notice(t('fileGraphSelfLink'));
 			return;

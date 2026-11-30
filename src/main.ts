@@ -17,7 +17,6 @@ import {
 	registerFileGraphMenu,
 	registerGraphRelationMenu,
 } from './ui/obsidian-ui';
-import { FilePilotError } from './error';
 import type { FileRecord } from './core/file-interface';
 import type { FileItemOpenAction } from './utils/file-item-gestures';
 import { openWindowsFolder } from './utils/native-path-opener';
@@ -413,13 +412,6 @@ export default class FilePilotPlugin extends Plugin {
 	}
 
 	async clearUserData(): Promise<void> {
-		if (this.fileGraphStatusBars?.isOperationInProgress) {
-			throw new FilePilotError(
-				'FILE_GRAPH_OPERATION_IN_PROGRESS',
-				'Cannot clear data during a graph operation',
-			);
-		}
-
 		await this.stateService.runExclusive('clear', async () => {
 			// Finish all previously accepted data mutations.
 			await this.stateService.waitForPendingMutations();

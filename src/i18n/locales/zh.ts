@@ -180,5 +180,7 @@ export const zh = {
 	graphStateUpdateFailed:
 		'{message}，但当前图谱名称更新失败。',
 	graphActionAlreadyOpen:
-		'已有图谱操作窗口打开或正在执行。',
+		'已有其他图谱操作窗口打开。',
+	graphActiveNameChanged:
+		'当前图谱已变更，请关闭并重新打开此窗口后再覆盖。',
 } satisfies Record<keyof typeof en, string>;

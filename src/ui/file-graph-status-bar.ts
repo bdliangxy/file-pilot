@@ -19,7 +19,6 @@ import { FilePilotError } from '../error';
 import { t } from '../i18n';
 interface GraphActionState {
 	modalOpen: boolean;
-	running: boolean;
 }
 export class FileGraphStatusBar extends Component {
 	private overlayEl!: HTMLDivElement;
@@ -361,10 +360,14 @@ export class FileGraphStatusBar extends Component {
 
 		if (
 			this.activeModal ||
-			this.actionState.modalOpen ||
-			this.actionState.running
+			this.actionState.modalOpen
 		) {
 			new Notice(t('graphActionAlreadyOpen'));
+			return;
+		}
+
+		if (this.stateService.isOperationInProgress) {
+			new Notice(t('pluginOperationInProgress'));
 			return;
 		}
 
@@ -372,16 +375,12 @@ export class FileGraphStatusBar extends Component {
 			this.app,
 			action,
 			async (name, overwrite) => {
-				this.actionState.running = true;
-
 				try {
-					return await this.executeAction(
-						action,
-						name,
-						overwrite,
+					return await this.stateService.runExclusive(
+						action.kind,
+						() => this.executeAction(action, name, overwrite),
 					);
 				} finally {
-					this.actionState.running = false;
 					this.onGraphsChanged();
 				}
 			},
@@ -412,13 +411,6 @@ export class FileGraphStatusBar extends Component {
 		name: string,
 		overwrite: boolean,
 	): Promise<string> {
-		if (this.stateService.isClearingData) {
-			throw new FilePilotError(
-				'CLEAR_IN_PROGRESS',
-				'Cannot manage graphs while clearing data',
-			);
-		}
-
 		switch (action.kind) {
 			case 'save': {
 				if (!this.storage.isValidGraphName(name)) {
@@ -516,6 +508,11 @@ export class FileGraphStatusBar extends Component {
 			return;
 		}
 
+		// The active graph may have changed while the save dialog was open.
+		if (this.stateService.getActiveGraphName() !== name) {
+			throw new Error(t('graphActiveNameChanged'));
+		}
+
 		const names = await this.storage.listGraphs();
 
 		if (!names.includes(name)) {
@@ -579,7 +576,6 @@ export class FileGraphStatusBars extends Component {
 
 	private readonly actionState: GraphActionState = {
 		modalOpen: false,
-		running: false,
 	};
 
 	private loaded = false;
@@ -592,11 +588,6 @@ export class FileGraphStatusBars extends Component {
 		private readonly stateService: PluginStateService,
 	) {
 		super();
-	}
-
-	get isOperationInProgress(): boolean {
-		return this.actionState.modalOpen ||
-			this.actionState.running;
 	}
 
 	onload(): void {

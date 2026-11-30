@@ -200,6 +200,12 @@ export class FileGraphActionModal extends Modal {
 	private getErrorMessage(error: unknown): string {
 		if (error instanceof FilePilotError) {
 			switch (error.code) {
+				case 'CLEAR_IN_PROGRESS':
+					return t('clearInProgress');
+
+				case 'PLUGIN_OPERATION_IN_PROGRESS':
+					return t('pluginOperationInProgress');
+
 				case 'FILE_GRAPH_NAME_INVALID':
 					return t('graphNameInvalid');
 

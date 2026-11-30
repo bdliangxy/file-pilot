@@ -61,12 +61,9 @@ export class FileGraphService {
 	/**
 	 * Capture the current File Pilot managed graph.
 	 * Only nodes participating in managed relationships are stored.
+	 * The calling operation owns the exclusive lock.
 	 */
 	async captureGraph(): Promise<GraphSnapshot> {
-		if (this.stateService.isClearingData) {
-			throw new FilePilotError('CLEAR_IN_PROGRESS');
-		}
-
 		// Key: The note's current path relative to the Vault.
 		// Value: The note's path and an optional fileId.
 		const identities = new Map<string, GraphNodeIdentity>();
@@ -80,10 +77,6 @@ export class FileGraphService {
 		// Read node identities and managed links from Markdown notes.
 		for (const note of this.app.vault.getMarkdownFiles()) {
 			const content = await this.app.vault.read(note);
-
-			if (this.stateService.isClearingData) {
-				throw new FilePilotError('CLEAR_IN_PROGRESS');
-			}
 
 			const info = getFrontMatterInfo(content);
 
@@ -542,10 +535,17 @@ export class FileGraphService {
 		target: TFile,
 		connected: boolean,
 	): Promise<boolean> {
-		if (this.stateService.isClearingData) {
-			throw new FilePilotError('CLEAR_IN_PROGRESS');
-		}
+		return this.stateService.runExclusive(
+			'edit',
+			() => this.setNodeConnectionInternal(source, target, connected),
+		);
+	}
 
+	private async setNodeConnectionInternal(
+		source: TFile,
+		target: TFile,
+		connected: boolean,
+	): Promise<boolean> {
 		if (connected && source.path === target.path) {
 			throw new FilePilotError(
 				'FILE_GRAPH_SELF_LINK',
@@ -633,10 +633,6 @@ export class FileGraphService {
 		await this.app.fileManager.processFrontMatter(
 			source,
 			(frontmatter: Record<string, unknown>) => {
-				if (this.stateService.isClearingData) {
-					throw new FilePilotError('CLEAR_IN_PROGRESS');
-				}
-
 				if (
 					this.app.vault.getFileByPath(source.path) !== source ||
 					this.app.vault.getFileByPath(target.path) !== target

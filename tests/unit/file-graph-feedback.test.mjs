@@ -25,6 +25,7 @@ test('graph edit errors produce localized notices and log the original error', t
         ['FILE_GRAPH_INVALID_NOTE_TYPE', 'fileGraphInvalidNoteType', false],
         ['FILE_GRAPH_FRONTMATTER_INVALID', 'fileGraphFrontmatterInvalid', true],
         ['CLEAR_IN_PROGRESS', 'clearInProgress', false],
+        ['PLUGIN_OPERATION_IN_PROGRESS', 'pluginOperationInProgress', false],
     ];
     try {
         for (const [language, locale] of [['en', en], ['zh', zh]]) {

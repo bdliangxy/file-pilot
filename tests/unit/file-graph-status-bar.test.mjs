@@ -215,7 +215,7 @@ test('shows only the empty message before any snapshots are saved', async t => {
 });
 
 test('saves, overwrites and saves as while refreshing both graph toolbars', async t => {
-    const { leaves, app, bars, storage, state, graphService } = await setup(t);
+    const { leaves, app, storage, state, graphService } = await setup(t);
     const [first, second] = leaves;
     button(first.view.containerEl, en.graphSave).click();
     let modal = currentModal(app);
@@ -223,7 +223,7 @@ test('saves, overwrites and saves as while refreshing both graph toolbars', asyn
     assert.equal(mode.options.has('overwrite'), false);
     inputName(modal, 'Graph A');
     button(modal.contentEl, en.graphSave).click();
-    await until(() => !bars.isOperationInProgress);
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     await until(() => selector(second).text === 'Current graph: Graph A');
     assert.equal(state.getActiveGraphName(), 'Graph A');
     assert.deepEqual(await storage.loadGraph('Graph A'), snapshot);
@@ -232,7 +232,7 @@ test('saves, overwrites and saves as while refreshing both graph toolbars', asyn
     modal = currentModal(app);
     assert.equal(descendants(modal.contentEl, el => el.tag === 'select')[0].value, 'overwrite');
     button(modal.contentEl, en.graphSave).click();
-    await until(() => !bars.isOperationInProgress);
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     assert.equal(graphService.captures, 2);
     assert.deepEqual(await storage.listGraphs(), ['Graph A']);
 
@@ -243,7 +243,7 @@ test('saves, overwrites and saves as while refreshing both graph toolbars', asyn
     select.dispatch('change');
     inputName(modal, 'Graph B');
     button(modal.contentEl, en.graphSave).click();
-    await until(() => !bars.isOperationInProgress);
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     await until(() => leaves.slice(0, 2).every(leaf => selector(leaf).text === 'Current graph: Graph B'));
     assert.deepEqual(await storage.listGraphs(), ['Graph A', 'Graph B']);
     assert.deepEqual(await storage.loadGraph('Graph A'), snapshot);
@@ -251,7 +251,7 @@ test('saves, overwrites and saves as while refreshing both graph toolbars', asyn
 });
 
 test('renames and deletes current or inactive snapshots without capturing graph relations', async t => {
-    const { leaves, app, bars, storage, state, graphService } = await setup(t, {
+    const { leaves, app, storage, state, graphService } = await setup(t, {
         names: ['Active', 'Other'], activeName: 'Active',
     });
     const [first, second] = leaves;
@@ -259,27 +259,27 @@ test('renames and deletes current or inactive snapshots without capturing graph 
     let modal = currentModal(app);
     inputName(modal, 'Renamed other');
     button(modal.contentEl, en.graphRename).click();
-    await until(() => !bars.isOperationInProgress);
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     assert.equal(state.getActiveGraphName(), 'Active');
 
     await menuAction(second, 'Active', en.graphRename);
     modal = currentModal(app);
     inputName(modal, 'Current');
     button(modal.contentEl, en.graphRename).click();
-    await until(() => !bars.isOperationInProgress);
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     await until(() => selector(first).text === 'Current graph: Current');
     assert.deepEqual(await storage.loadGraph('Current'), snapshot);
 
     await menuAction(first, 'Renamed other', en.graphDelete);
     modal = currentModal(app);
     button(modal.contentEl, en.graphDelete).click();
-    await until(() => !bars.isOperationInProgress);
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     assert.equal(state.getActiveGraphName(), 'Current');
 
     await menuAction(second, 'Current', en.graphDelete);
     modal = currentModal(app);
     button(modal.contentEl, en.graphDelete).click();
-    await until(() => !bars.isOperationInProgress);
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     await until(() => leaves.slice(0, 2).every(leaf => selector(leaf).text === en.graphUnsaved));
     assert.equal(state.getActiveGraphName(), null);
     assert.deepEqual(await storage.listGraphs(), []);
@@ -287,7 +287,7 @@ test('renames and deletes current or inactive snapshots without capturing graph 
 });
 
 test('blocks simultaneous dialogs and duplicate submissions, including while a view closes', async t => {
-    const { bars, leaves, app, workspace, graphService } = await setup(t);
+    const { state, leaves, app, workspace, graphService } = await setup(t);
     const [first, second] = leaves;
     let finishCapture;
     graphService.captureGraph = () => {
@@ -298,6 +298,7 @@ test('blocks simultaneous dialogs and duplicate submissions, including while a v
     const modal = currentModal(app);
     button(second.view.containerEl, en.graphSave).click();
     assert.equal(currentModal(app), modal);
+    assert.equal(state.activeOperation, null);
     assert.equal(Notice.messages.at(-1), en.graphActionAlreadyOpen);
     inputName(modal, 'Pending');
     const save = button(modal.contentEl, en.graphSave);
@@ -312,20 +313,25 @@ test('blocks simultaneous dialogs and duplicate submissions, including while a v
     workspace.emit('layout-change');
     await nextTurn();
     assert.equal(modal.isOpen, false);
-    assert.equal(bars.isOperationInProgress, true);
+    assert.equal(state.activeOperation, 'save');
+    await assert.rejects(state.runExclusive('clear', async () => assert.fail('Clearing must not run')), {
+        code: 'PLUGIN_OPERATION_IN_PROGRESS',
+    });
     button(second.view.containerEl, en.graphSave).click();
     assert.equal(app.openModals.size, 0);
+    assert.equal(Notice.messages.at(-1), en.pluginOperationInProgress);
     finishCapture(snapshot);
-    await until(() => !bars.isOperationInProgress);
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     await until(() => selector(second).text === 'Current graph: Pending');
     button(second.view.containerEl, en.graphSave).click();
     assert.ok(currentModal(app));
     currentModal(app).close();
-    assert.equal(bars.isOperationInProgress, false);
+    assert.equal(state.activeOperation, null);
+    assert.equal(app.openModals.size, 0);
 });
 
 test('rejects graph action dialogs during data clearing', async t => {
-    const { bars, leaves, app, state } = await setup(t, {
+    const { leaves, app, state } = await setup(t, {
         names: ['Active'], activeName: 'Active',
     });
     await state.runExclusive('clear', async () => {
@@ -334,14 +340,14 @@ test('rejects graph action dialogs during data clearing', async t => {
         assert.equal(Notice.messages.at(-1), en.clearInProgress);
         await menuAction(leaves[1], 'Active', en.graphDelete);
         assert.equal(app.openModals.size, 0);
-        assert.equal(bars.isOperationInProgress, false);
+        assert.equal(state.activeOperation, 'clear');
     });
     button(leaves[0].view.containerEl, en.graphSave).click();
     assert.ok(currentModal(app));
 });
 
 test('shows errors in the action row and permits retry after a rejected name', async t => {
-    const { bars, leaves, app, storage, graphService } = await setup(t, {
+    const { state, leaves, app, storage, graphService } = await setup(t, {
         names: ['Existing'],
     });
     button(leaves[0].view.containerEl, en.graphSave).click();
@@ -353,11 +359,122 @@ test('shows errors in the action row and permits retry after a rejected name', a
     await until(() => feedback.classes.has('is-error'));
     assert.equal(feedback.text, en.graphNameExists);
     assert.equal(modal.isOpen, true);
-    assert.equal(bars.isOperationInProgress, true);
+    assert.equal(state.activeOperation, null);
+    assert.equal(app.openModals.size, 1);
     assert.equal(graphService.captures, 0);
     inputName(modal, 'Different');
     save.click();
-    await until(() => !bars.isOperationInProgress);
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     assert.equal(feedback.classes.has('is-error'), false);
     assert.deepEqual(await storage.listGraphs(), ['Different', 'Existing']);
+});
+
+test('dialog submission rechecks the shared lock and refuses a stale overwrite target', async t => {
+    const { leaves, app, state, storage, graphService } = await setup(t, {
+        names: ['Active'], activeName: 'Active',
+    });
+    button(leaves[0].view.containerEl, en.graphSave).click();
+    const modal = currentModal(app);
+    const save = button(modal.contentEl, en.graphSave);
+    const feedback = byClass(modal.contentEl, 'file-pilot-graph-action-feedback');
+    assert.equal(state.activeOperation, null);
+    for (const operation of ['sync', 'settings', 'portal', 'edit', 'clear']) {
+        await state.runExclusive(operation, async () => {
+            save.click();
+            const expected = operation === 'clear' ? en.clearInProgress : en.pluginOperationInProgress;
+            await until(() => feedback.text === expected);
+            assert.equal(state.activeOperation, operation);
+            assert.equal(graphService.captures, 0);
+            assert.equal(modal.isOpen, true);
+        });
+    }
+    await state.runExclusive('clear', () => state.resetAllData());
+    save.click();
+    await until(() => feedback.classes.has('is-error') && feedback.text.includes(en.graphActiveNameChanged));
+    assert.equal(state.activeOperation, null);
+    assert.deepEqual(await storage.loadGraph('Active'), snapshot);
+    assert.equal(graphService.captures, 0);
+    modal.close();
+});
+
+test('save, rename and delete retain the lock through active name persistence', async t => {
+    const { leaves, app, state, storage, workspace } = await setup(t);
+    const persist = state.setActiveGraphName.bind(state);
+    const cases = [
+        { kind: 'save', label: en.graphSave, name: 'First', oldName: null },
+        { kind: 'rename', label: en.graphRename, name: 'Renamed', oldName: 'First' },
+        { kind: 'delete', label: en.graphDelete, name: null, oldName: 'Renamed' },
+    ];
+    for (const { kind, label, name, oldName } of cases) {
+        let release;
+        let entered = false;
+        const pending = new Promise(resolve => { release = resolve; });
+        state.setActiveGraphName = async value => {
+            entered = true;
+            assert.equal(value, name);
+            await pending;
+            return persist(value);
+        };
+        if (kind === 'save') {
+            button(leaves[0].view.containerEl, label).click();
+        } else {
+            await menuAction(leaves[0], oldName, label);
+        }
+        const modal = currentModal(app);
+        if (kind !== 'delete') inputName(modal, name);
+        button(modal.contentEl, label).click();
+        try {
+            await until(() => entered);
+            assert.equal(state.activeOperation, kind);
+            assert.equal(state.getActiveGraphName(), oldName);
+            assert.deepEqual(await storage.listGraphs(), name === null ? [] : [name]);
+            for (const operation of ['sync', 'clear', 'settings', 'portal', 'edit']) {
+                await assert.rejects(
+                    state.runExclusive(operation, async () => assert.fail('Conflicting action ran')),
+                    { code: 'PLUGIN_OPERATION_IN_PROGRESS' },
+                );
+            }
+        } finally {
+            release();
+            await until(() => !state.isOperationInProgress && app.openModals.size === 0);
+        }
+        const expected = name === null ? en.graphUnsaved : 'Current graph: ' + name;
+        await until(() => leaves.filter(leaf => leaf.getViewState().type === 'graph')
+            .every(leaf => selector(leaf).text === expected));
+        assert.equal(state.getActiveGraphName(), name);
+        if (kind === 'rename') {
+            const newLeaf = graphLeaf();
+            leaves.push(newLeaf);
+            workspace.emit('layout-change');
+            await until(() => newLeaf.view.containerEl.querySelector('.file-pilot-graph-selector'));
+            await until(() => selector(newLeaf).text === expected);
+        }
+    }
+});
+
+test('failed graph persistence releases the lock without changing any toolbar name', async t => {
+    const { leaves, app, state, storage } = await setup(t, {
+        names: ['Active'], activeName: 'Active',
+    });
+    const saveGraph = storage.saveGraph.bind(storage);
+    storage.saveGraph = async () => { throw new Error('disk failure'); };
+    button(leaves[0].view.containerEl, en.graphSave).click();
+    const modal = currentModal(app);
+    const mode = descendants(modal.contentEl, el => el.tag === 'select')[0];
+    mode.value = 'new';
+    mode.dispatch('change');
+    inputName(modal, 'Failed');
+    const save = button(modal.contentEl, en.graphSave);
+    const feedback = byClass(modal.contentEl, 'file-pilot-graph-action-feedback');
+    save.click();
+    await until(() => feedback.classes.has('is-error'));
+    assert.match(feedback.text, /disk failure/);
+    assert.equal(state.activeOperation, null);
+    assert.equal(state.getActiveGraphName(), 'Active');
+    assert.deepEqual(await storage.listGraphs(), ['Active']);
+    assert.ok(leaves.slice(0, 2).every(leaf => selector(leaf).text === 'Current graph: Active'));
+    storage.saveGraph = saveGraph;
+    save.click();
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
+    await until(() => leaves.slice(0, 2).every(leaf => selector(leaf).text === 'Current graph: Failed'));
 });
