@@ -52,13 +52,13 @@ flowchart TD
     Main -->|"Manage and refresh graph toolbars"| Bars["FileGraphStatusBars"]
     Bars -->|"Create and manage per-view toolbars"| Bar["FileGraphStatusBar"]
     Bar -->|"Open snapshot action dialogs"| ActionModal["FileGraphActionModal"]
-    Bar -->|"Capture managed graph"| Graph
+    Bar -->|"Capture Shadow Note and Portal Note relationships"| Graph
     Bar -->|"List, save, rename and delete snapshots"| Storage
     Bar -->|"Read and update graph state under operation lock"| State["PluginStateService"]
     Graph -->|"Build snapshots"| GraphData["FileGraphData"]
     Storage -->|"Validate snapshots"| GraphData
 
-    Modal -->|"Query and edit connections"| Graph
+    Modal -->|"Query and edit Vault note connections"| Graph
     Modal -->|"Read File Summary"| Shadow["ShadowNoteService"]
     Modal -->|"Identify managed folders"| State
     Modal -->|"Show graph feedback and enable dragging"| GraphUtils["FileGraphUtils"]
@@ -67,7 +67,7 @@ flowchart TD
     View["FilePilotView"] -->|"Show graph feedback"| GraphUtils
 
     Portal -->|"Build PortalTreeNode"| PortalTree["PortalTreeUtils"]
-    Graph -->|"Read settings, acquire edit lock and mark graph dirty"| State
+    Graph -->|"Read records and settings; acquire edit lock and mark graph dirty"| State
     Graph -->|"Collect parent-child relationships"| GraphUtils
     Graph -->|"Use PortalTreeNode"| PortalTree
     GraphUtils -->|"Traverse PortalTreeNode"| PortalTree
