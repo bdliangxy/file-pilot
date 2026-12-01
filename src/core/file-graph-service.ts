@@ -58,15 +58,39 @@ export class FileGraphService {
 		private readonly stateService: PluginStateService,
 	) { }
 
+	private getPortalNotePath(): string {
+		const projectName = this.stateService.getProjectName();
+		return `${projectName || 'PORTAL NOTE'}.md`;
+	}
+
 	/**
-	 * Capture the current File Pilot managed graph.
-	 * Only nodes participating in managed relationships are stored.
+	 * Define the snapshot scope using FileRecords and the current Portal Note.
+	 * Relation editing is not restricted to this scope.
+	 */
+	private getSnapshotNodeIdentities(
+		records: readonly FileRecord[] = this.stateService.getFileRecords(),
+	): Map<string, GraphNodeIdentity> {
+		const portalPath = this.getPortalNotePath();
+		const identities = new Map<string, GraphNodeIdentity>();
+		identities.set(portalPath, { path: portalPath });
+
+		for (const record of records) {
+			identities.set(record.shadowNotePath, {
+				path: record.shadowNotePath,
+				fileId: record.id,
+			});
+		}
+
+		return identities;
+	}
+
+	/**
+	 * Capture relationships between managed Shadow Notes and the Portal Note.
+	 * Only nodes participating in captured relationships are stored.
 	 * The calling operation owns the exclusive lock.
 	 */
 	async captureGraph(): Promise<GraphSnapshot> {
-		// Key: The note's current path relative to the Vault.
-		// Value: The note's path and an optional fileId.
-		const identities = new Map<string, GraphNodeIdentity>();
+		const identities = this.getSnapshotNodeIdentities();
 
 		// Temporarily stores notes with outgoing links and their original file-pilot-links.
 		const sourceLinks: {
@@ -74,8 +98,13 @@ export class FileGraphService {
 			links: string[];
 		}[] = [];
 
-		// Read node identities and managed links from Markdown notes.
-		for (const note of this.app.vault.getMarkdownFiles()) {
+		// Read only notes belonging to the snapshot scope.
+		for (const path of identities.keys()) {
+			const note = this.app.vault.getFileByPath(path);
+			if (note === null || note.extension !== 'md') {
+				continue;
+			}
+
 			const content = await this.app.vault.read(note);
 
 			const info = getFrontMatterInfo(content);
@@ -106,21 +135,6 @@ export class FileGraphService {
 
 			const properties =
 				parsed as Record<string, unknown>;
-
-			const identity: GraphNodeIdentity = {
-				path: note.path,
-			};
-
-			const fileId = properties['file-id'];
-
-			if (
-				typeof fileId === 'string' &&
-				fileId.trim().length > 0
-			) {
-				identity.fileId = fileId;
-			}
-
-			identities.set(note.path, identity);
 
 			const raw = properties[GRAPH_LINKS_PROPERTY];
 
@@ -192,6 +206,7 @@ export class FileGraphService {
 
 				if (
 					target === null ||
+					target.extension !== 'md' ||
 					target.path === note.path
 				) {
 					continue;
@@ -338,8 +353,7 @@ export class FileGraphService {
 		const records = relations.map(
 			relation => relation.childRecord,
 		);
-		const projectName = this.stateService.getProjectName();
-		const portalPath = `${projectName || 'PORTAL NOTE'}.md`;
+		const portalPath = this.getPortalNotePath();
 
 		const portalEntry = this.app.vault.getAbstractFileByPath(
 			portalPath,
@@ -427,6 +441,9 @@ export class FileGraphService {
 			updates.push({ note, targets });
 		}
 
+		// Use the same FileRecord snapshot for both the desired links and their scope.
+		const snapshotPaths = new Set(this.getSnapshotNodeIdentities(records).keys());
+
 		let updatedNoteCount = 0;
 		let unchangedNoteCount = 0;
 
@@ -454,6 +471,7 @@ export class FileGraphService {
 			const changed = await this.updateNoteLinks(
 				update.note,
 				links,
+				snapshotPaths,
 			);
 
 			if (changed) {
@@ -470,12 +488,13 @@ export class FileGraphService {
 	}
 
 	/**
-	 * Update only the plugin-managed links property.
-	 * Skip writing when the current links are already identical.
+	 * Replace only links within the snapshot scope, preserving all other links.
+	 * Skip writing when the scoped links are already identical.
 	 */
 	private async updateNoteLinks(
 		note: TFile,
 		links: readonly string[],
+		snapshotPaths: ReadonlySet<string>,
 	): Promise<boolean> {
 		const content = await this.app.vault.read(note);
 		const info = getFrontMatterInfo(content);
@@ -504,30 +523,73 @@ export class FileGraphService {
 			);
 		}
 
-		const properties = parsed as Record<string, unknown>;
-		const current = properties[GRAPH_LINKS_PROPERTY];
+		const getUpdatedLinks = (raw: unknown): string[] | null => {
+			if (raw === undefined) {
+				return [...links];
+			}
 
-		if (
-			Array.isArray(current) &&
-			current.length === links.length &&
-			current.every(
-				(value, index) => value === links[index],
-			)
-		) {
+			if (
+				!Array.isArray(raw) ||
+				!raw.every((value: unknown): value is string => typeof value === 'string')
+			) {
+				throw new FilePilotError(
+					'FILE_GRAPH_FRONTMATTER_INVALID',
+					`Invalid graph links: ${note.path}`,
+				);
+			}
+
+			const scoped: string[] = [];
+			const preserved: string[] = [];
+			for (const link of raw) {
+				const target = this.resolveManagedLink(note, link);
+				if (
+					target !== null &&
+					target.extension === 'md' &&
+					snapshotPaths.has(target.path)
+				) {
+					scoped.push(link);
+				} else {
+					preserved.push(link);
+				}
+			}
+
+			if (
+				scoped.length === links.length &&
+				scoped.every((value, index) => value === links[index])
+			) {
+				return null;
+			}
+
+			// Preserve unresolved links and links to notes outside the snapshot.
+			const preservedSet = new Set(preserved);
+			const nextLinks = [...links.filter(link => !preservedSet.has(link)), ...preserved];
+			return raw.length === nextLinks.length &&
+				raw.every((value, index) => value === nextLinks[index])
+				? null
+				: nextLinks;
+		};
+
+		const properties = parsed as Record<string, unknown>;
+		if (getUpdatedLinks(properties[GRAPH_LINKS_PROPERTY]) === null) {
 			return false;
 		}
 
 		// Persist the dirty flag before changing the working graph.
 		await this.stateService.markGraphDirty();
 
+		let changed = false;
 		await this.app.fileManager.processFrontMatter(
 			note,
 			(frontmatter: Record<string, unknown>) => {
-				frontmatter[GRAPH_LINKS_PROPERTY] = [...links];
+				const nextLinks = getUpdatedLinks(frontmatter[GRAPH_LINKS_PROPERTY]);
+				if (nextLinks !== null) {
+					frontmatter[GRAPH_LINKS_PROPERTY] = nextLinks;
+					changed = true;
+				}
 			},
 		);
 
-		return true;
+		return changed;
 	}
 
 	/**
@@ -631,8 +693,15 @@ export class FileGraphService {
 			return false;
 		}
 
-		// Persist the dirty flag before changing the working graph.
-		await this.stateService.markGraphDirty();
+		// Only changes within the snapshot scope affect its dirty flag.
+		const identities = this.getSnapshotNodeIdentities();
+		if (
+			target.extension === 'md' &&
+			identities.has(source.path) &&
+			identities.has(target.path)
+		) {
+			await this.stateService.markGraphDirty();
+		}
 
 		let changed = false;
 

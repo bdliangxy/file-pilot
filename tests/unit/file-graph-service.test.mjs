@@ -127,9 +127,7 @@ async function createFixture({
     const stateService = new PluginStateService(adapter);
     await stateService.load();
     stateService.getProjectName = () => projectName;
-    stateService.getFileRecords = () => {
-        throw new Error('Graph service must not reload FileRecords');
-    };
+    stateService.getFileRecords = () => structuredClone(records);
     const service = new FileGraphService(app, stateService);
     const tree = buildPortalTree(records, projectName);
 
@@ -151,6 +149,7 @@ test('writes the portal root and direct child relationships, including empty fol
     ];
     const f = await createFixture({ records });
 
+    f.stateService.getFileRecords = () => assert.fail('Synchronization must use the supplied tree');
     const result = await f.service.syncLocationGraph(f.tree);
 
     assert.deepEqual(result, { updatedNoteCount: 5, unchangedNoteCount: 0 });
@@ -498,7 +497,9 @@ test('rejects competing operations before reading or writing a managed link', as
 });
 
 test('holds the edit lock through Frontmatter persistence and releases it on failure', async () => {
-    const f = await createFixture({ extraFiles: { 'A.md': '' } });
+    const f = await createFixture({
+        records: [makeFileRecord('File00000001', { path: 'a.pdf', shadowNotePath: 'A.md' })],
+    });
     const source = f.entries.get('A.md');
     const target = f.entries.get('Project.md');
     const process = f.app.fileManager.processFrontMatter;
@@ -557,48 +558,67 @@ test('revalidates the latest managed property inside processFrontMatter', async 
     assert.deepEqual(f.writes, []);
 });
 
-test('captures only managed Markdown relationships with both node identities', async () => {
+test('captures only relations between registered Shadow Notes and the current Portal Note', async () => {
+    const record = makeFileRecord('Ab7Xc9Km2LdQ', { shadowNotePath: 'ShadowNotes/report.md' });
+    const folder = makeFolder('File00000002', 'Empty');
     const f = await createFixture({
+        records: [record, folder],
         portalContent: [
             '---',
+            'file-id: "NotAPortalID"',
             'file-pilot-links:',
             '  - "[[ShadowNotes/report]]"',
             '  - "[[ShadowNotes/report|Report]]"',
             '  - "[[Missing]]"',
             '  - "[[image.png]]"',
             '  - "[[Project]]"',
+            '  - "[[Design]]"',
+            '  - "[[ShadowNotes/Copy]]"',
             'other-links: ["[[Other]]"]',
             '---',
             '[[Isolated]]',
         ].join('\n'),
-        extraFiles: {
+        noteContents: {
             'ShadowNotes/report.md': [
                 '---',
-                'file-id: "Ab7Xc9Km2LdQ"',
-                'file-pilot-links: ["[[Design#Overview]]"]',
+                'file-id: "WrongFileId"',
+                'file-pilot-links: ["[[Design#Overview]]", "[[Project]]", "[[ShadowNotes/File00000002]]"]',
                 '---',
             ].join('\n'),
-            'Design.md': '# Design',
+            [folder.shadowNotePath]: '# Folder without a file-id property',
+        },
+        extraFiles: {
+            'ShadowNotes/Copy.md': '---\nfile-id: "Ab7Xc9Km2LdQ"\nfile-pilot-links: ["[[Project]]"]\n---\n',
+            'Design.md': '---\nfile-pilot-links: ["[[Project]]", "[[Other]]"]\n---\n',
             'Isolated.md': '# Isolated',
-            'Other.md': '',
+            'Other.md': '---\nvalue: [\n---\n',
             'image.png': '',
         },
     });
 
     const before = new Map(f.contents);
+    const read = f.app.vault.read;
+    const reads = [];
+    f.app.vault.getMarkdownFiles = () => assert.fail('Capture must not enumerate the Vault');
+    f.app.vault.read = async file => {
+        reads.push(file.path);
+        return read(file);
+    };
     const snapshot = await f.service.captureGraph();
 
     assert.deepEqual(snapshot, {
         version: 1,
         nodes: [
             { path: 'Project.md' },
-            { path: 'ShadowNotes/report.md', fileId: 'Ab7Xc9Km2LdQ' },
-            { path: 'Design.md' },
+            { path: record.shadowNotePath, fileId: record.id },
+            { path: folder.shadowNotePath, fileId: folder.id },
         ],
-        relations: { 0: [1], 1: [2] },
+        relations: { 0: [1], 1: [0, 2] },
     });
+    assert.deepEqual(reads, ['Project.md', record.shadowNotePath, folder.shadowNotePath]);
     assert.deepEqual(f.contents, before);
     assert.deepEqual(f.writes, []);
+    assert.equal(f.dataWrites.length, 0);
 });
 
 test('captures an empty graph when no managed relationship resolves', async () => {
@@ -611,9 +631,12 @@ test('captures an empty graph when no managed relationship resolves', async () =
     });
 });
 
-test('captures reciprocal links and preserves duplicate file IDs', async () => {
+test('captures reciprocal links using distinct FileRecord IDs despite duplicate frontmatter IDs', async () => {
+    const a = makeFileRecord('File00000001', { path: 'a.pdf', shadowNotePath: 'A.md' });
+    const b = makeFileRecord('File00000002', { path: 'b.pdf', shadowNotePath: 'B.md' });
     const f = await createFixture({
-        extraFiles: {
+        records: [a, b],
+        noteContents: {
             'A.md': '---\nfile-id: "Ab7Xc9Km2LdQ"\nfile-pilot-links: ["[[B]]"]\n---\n',
             'B.md': '---\nfile-id: "Ab7Xc9Km2LdQ"\nfile-pilot-links: ["[[A]]"]\n---\n',
         },
@@ -621,8 +644,8 @@ test('captures reciprocal links and preserves duplicate file IDs', async () => {
     assert.deepEqual(await f.service.captureGraph(), {
         version: 1,
         nodes: [
-            { path: 'A.md', fileId: 'Ab7Xc9Km2LdQ' },
-            { path: 'B.md', fileId: 'Ab7Xc9Km2LdQ' },
+            { path: 'A.md', fileId: a.id },
+            { path: 'B.md', fileId: b.id },
         ],
         relations: { 0: [1], 1: [0] },
     });
@@ -650,7 +673,10 @@ test('rejects invalid frontmatter during graph capture without writing', async (
         '---\nfile-pilot-links: invalid\n---\n',
         '---\nfile-pilot-links: [42]\n---\n',
     ]) {
-        const f = await createFixture({ extraFiles: { 'A.md': content } });
+        const f = await createFixture({
+            records: [makeFileRecord('File00000001', { path: 'a.pdf', shadowNotePath: 'A.md' })],
+            noteContents: { 'A.md': content },
+        });
         await assert.rejects(f.service.captureGraph(), {
             code: 'FILE_GRAPH_FRONTMATTER_INVALID',
         });
@@ -679,7 +705,9 @@ test('captures graph relations under the calling save lock without nested acquis
 });
 
 test('marks additions and removals dirty before writing, but leaves no-op edits clean', async () => {
-    const f = await createFixture({ extraFiles: { 'A.md': '' } });
+    const f = await createFixture({
+        records: [makeFileRecord('File00000001', { path: 'a.pdf', shadowNotePath: 'A.md' })],
+    });
     const source = f.entries.get('A.md');
     const target = f.entries.get('Project.md');
     const process = f.app.fileManager.processFrontMatter;
@@ -704,7 +732,9 @@ test('marks additions and removals dirty before writing, but leaves no-op edits 
 });
 
 test('does not write graph relations if dirty flag persistence fails', async () => {
-    const f = await createFixture({ extraFiles: { 'A.md': '' } });
+    const f = await createFixture({
+        records: [makeFileRecord('File00000001', { path: 'a.pdf', shadowNotePath: 'A.md' })],
+    });
     const failure = new Error('dirty persistence failed');
     f.adapter.saveData = async () => { throw failure; };
     const original = new Map(f.contents);
@@ -742,4 +772,135 @@ test('retains the persisted dirty flag when a later synchronization write fails'
     assert.equal(f.stateService.activeOperation, null);
     assert.equal(f.stateService.getGraphState().graphDirty, true);
     assert.equal(f.dataWrites.length, 1);
+});
+
+test('ordinary-note edits remain allowed without changing either clean or dirty snapshot state', async () => {
+    const f = await createFixture({
+        records: [makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/A.md' })],
+        extraFiles: { 'Ordinary.md': '', 'Other.md': '', 'ShadowNotes/Copy.md': '---\nfile-id: File00000001\n---\n' },
+    });
+    const pairs = [
+        ['Ordinary.md', 'Other.md'],
+        ['Ordinary.md', 'ShadowNotes/A.md'],
+        ['ShadowNotes/A.md', 'Ordinary.md'],
+        ['Project.md', 'Ordinary.md'],
+        ['Ordinary.md', 'Project.md'],
+        ['ShadowNotes/Copy.md', 'ShadowNotes/A.md'],
+    ];
+    for (const dirty of [false, true]) {
+        await f.stateService.setGraphState('Saved', dirty);
+        const count = f.dataWrites.length;
+        const persist = f.adapter.saveData;
+        f.adapter.saveData = async () => assert.fail('Out-of-scope edits must not persist graph state');
+        for (const [sourcePath, targetPath] of pairs) {
+            const source = f.entries.get(sourcePath);
+            const target = f.entries.get(targetPath);
+            assert.equal(await f.service.setNodeConnection(source, target, true), true);
+            assert.deepEqual(f.properties(sourcePath)['file-pilot-links'], [
+                '[[' + targetPath.replace(/\.md$/, '') + ']]',
+            ]);
+            assert.deepEqual(await f.service.captureGraph(), { version: 1, nodes: [], relations: {} });
+            assert.equal(await f.service.setNodeConnection(source, target, false), true);
+            assert.deepEqual(f.properties(sourcePath)['file-pilot-links'], []);
+            assert.equal(f.stateService.activeOperation, null);
+            assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'Saved', graphDirty: dirty });
+        }
+        assert.equal(f.dataWrites.length, count);
+        f.adapter.saveData = persist;
+    }
+});
+
+test('captures links only to existing managed Markdown endpoints', async () => {
+    const records = [
+        makeFileRecord('File00000001', { path: 'missing.pdf', shadowNotePath: 'ShadowNotes/Missing.md' }),
+        makeFileRecord('File00000002', { path: 'other.pdf', shadowNotePath: 'ShadowNotes/Attachment.png' }),
+    ];
+    const f = await createFixture({
+        records,
+        missingPaths: ['ShadowNotes/Missing.md'],
+        portalContent: '---\nfile-pilot-links: ["[[ShadowNotes/Missing]]", "[[ShadowNotes/Attachment.png]]"]\n---\n',
+    });
+    assert.deepEqual(await f.service.captureGraph(), { version: 1, nodes: [], relations: {} });
+});
+
+test('location synchronization replaces only scoped links and preserves external and unresolved values', async () => {
+    const folder = makeFolder('folder', 'Docs');
+    const record = makeFileRecord('report', { path: 'Docs/report.pdf', shadowNotePath: 'ShadowNotes/report.md' });
+    const preserved = ['[[Ordinary|Alias]]', '[[Missing]]', '[[image.png]]', 'plain text', '[[ShadowNotes/Copy]]'];
+    const property = links => '---\n' + stringifyYaml({ 'file-pilot-links': links, tags: ['keep'] }) + '---\nBody\n';
+    const f = await createFixture({
+        records: [folder, record],
+        portalContent: property(['[[ShadowNotes/report]]', ...preserved]),
+        noteContents: {
+            [folder.shadowNotePath]: property(['[[Project]]', ...preserved]),
+            [record.shadowNotePath]: property(['[[Project]]', ...preserved]),
+        },
+        extraFiles: {
+            'Ordinary.md': property(['[[Project]]', '[[ShadowNotes/report]]']),
+            'image.png': '',
+            'ShadowNotes/Copy.md': '---\nfile-id: report\n---\n',
+        },
+    });
+    const ordinary = f.contents.get('Ordinary.md');
+    const copy = f.contents.get('ShadowNotes/Copy.md');
+    assert.deepEqual(await f.service.syncLocationGraph(f.tree), { updatedNoteCount: 3, unchangedNoteCount: 0 });
+    assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[ShadowNotes/folder]]', ...preserved]);
+    assert.deepEqual(f.properties(folder.shadowNotePath)['file-pilot-links'], ['[[ShadowNotes/report]]', ...preserved]);
+    assert.deepEqual(f.properties(record.shadowNotePath)['file-pilot-links'], preserved);
+    for (const path of ['Project.md', folder.shadowNotePath, record.shadowNotePath]) {
+        assert.deepEqual(f.properties(path).tags, ['keep']);
+        assert.ok(f.contents.get(path).endsWith('Body\n'));
+    }
+    assert.equal(f.contents.get('Ordinary.md'), ordinary);
+    assert.equal(f.contents.get('ShadowNotes/Copy.md'), copy);
+    assert.equal(f.dataWrites.length, 1);
+    await f.stateService.setGraphState('Saved', false);
+    const dataCount = f.dataWrites.length;
+    const before = new Map(f.contents);
+    assert.deepEqual(await f.service.syncLocationGraph(f.tree), { updatedNoteCount: 0, unchangedNoteCount: 3 });
+    assert.deepEqual(f.contents, before);
+    assert.equal(f.writes.length, 3);
+    assert.equal(f.dataWrites.length, dataCount);
+    assert.equal(f.stateService.getGraphState().graphDirty, false);
+});
+
+test('synchronization preserves external links added between reading and writing', async () => {
+    const record = makeFileRecord('report', { path: 'report.pdf', shadowNotePath: 'ShadowNotes/report.md' });
+    const f = await createFixture({
+        records: [record],
+        extraFiles: { 'Ordinary.md': '' },
+    });
+    const process = f.app.fileManager.processFrontMatter;
+    f.app.fileManager.processFrontMatter = async (file, callback) => {
+        if (file.path === 'Project.md') {
+            f.contents.set(file.path, '---\nfile-pilot-links: ["[[Ordinary]]"]\n---\n');
+        }
+        return process(file, callback);
+    };
+    await f.service.syncLocationGraph(f.tree);
+    assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[ShadowNotes/report]]', '[[Ordinary]]']);
+});
+
+test('synchronization rejects malformed link properties instead of discarding unknown values', async () => {
+    for (const value of ['invalid', '[42]']) {
+        const f = await createFixture({ portalContent: '---\nfile-pilot-links: ' + value + '\n---\n' });
+        const before = new Map(f.contents);
+        await assert.rejects(f.service.syncLocationGraph(f.tree), { code: 'FILE_GRAPH_FRONTMATTER_INVALID' });
+        assert.deepEqual(f.contents, before);
+        assert.deepEqual(f.writes, []);
+        assert.equal(f.dataWrites.length, 0);
+    }
+});
+
+test('synchronization revalidates the latest link property before replacing scoped links', async () => {
+    const f = await createFixture();
+    const process = f.app.fileManager.processFrontMatter;
+    f.app.fileManager.processFrontMatter = async (file, callback) => {
+        f.contents.set(file.path, '---\nfile-pilot-links: invalid\n---\n');
+        return process(file, callback);
+    };
+    await assert.rejects(f.service.syncLocationGraph(f.tree), { code: 'FILE_GRAPH_FRONTMATTER_INVALID' });
+    assert.equal(f.properties('Project.md')['file-pilot-links'], 'invalid');
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.stateService.getGraphState().graphDirty, true);
 });
