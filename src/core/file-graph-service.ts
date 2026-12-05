@@ -14,7 +14,9 @@ import type { PortalTreeNode } from '../utils/portal-tree-utils';
 import { collectPortalTreeRelations } from '../utils/file-graph-utils';
 import {
 	GRAPH_SNAPSHOT_VERSION,
+	getGraphScope,
 	type GraphNodeIdentity,
+	type GraphScope,
 	type GraphSnapshot,
 } from '../data/file-graph-data';
 
@@ -64,10 +66,10 @@ export class FileGraphService {
 	}
 
 	/**
-	 * Define the snapshot scope using FileRecords and the current Portal Note.
+	 * Define the location graph scope using FileRecords and the current Portal Note.
 	 * Relation editing is not restricted to this scope.
 	 */
-	private getSnapshotNodeIdentities(
+	private getLocationNodeIdentities(
 		records: readonly FileRecord[] = this.stateService.getFileRecords(),
 	): Map<string, GraphNodeIdentity> {
 		const portalPath = this.getPortalNotePath();
@@ -85,12 +87,28 @@ export class FileGraphService {
 	}
 
 	/**
-	 * Capture relationships between managed Shadow Notes and the Portal Note.
+	 * Capture File Pilot relationships within the requested graph scope.
 	 * Only nodes participating in captured relationships are stored.
 	 * The calling operation owns the exclusive lock.
 	 */
-	async captureGraph(): Promise<GraphSnapshot> {
-		const identities = this.getSnapshotNodeIdentities();
+	async captureGraph(scope: GraphScope): Promise<GraphSnapshot> {
+		const locationIdentities = this.getLocationNodeIdentities();
+		const notes = scope === 'location'
+			? Array.from(locationIdentities.keys())
+				.map(path => this.app.vault.getFileByPath(path))
+				.filter(
+					(note): note is TFile =>
+						note !== null && note.extension === 'md',
+				)
+			: this.app.vault.getMarkdownFiles();
+
+		const identities = new Map<string, GraphNodeIdentity>();
+		for (const note of notes) {
+			identities.set(
+				note.path,
+				locationIdentities.get(note.path) ?? { path: note.path },
+			);
+		}
 
 		// Temporarily stores notes with outgoing links and their original file-pilot-links.
 		const sourceLinks: {
@@ -99,12 +117,7 @@ export class FileGraphService {
 		}[] = [];
 
 		// Read only notes belonging to the snapshot scope.
-		for (const path of identities.keys()) {
-			const note = this.app.vault.getFileByPath(path);
-			if (note === null || note.extension !== 'md') {
-				continue;
-			}
-
+		for (const note of notes) {
 			const content = await this.app.vault.read(note);
 
 			const info = getFrontMatterInfo(content);
@@ -442,7 +455,7 @@ export class FileGraphService {
 		}
 
 		// Use the same FileRecord snapshot for both the desired links and their scope.
-		const snapshotPaths = new Set(this.getSnapshotNodeIdentities(records).keys());
+		const snapshotPaths = new Set(this.getLocationNodeIdentities(records).keys());
 
 		let updatedNoteCount = 0;
 		let unchangedNoteCount = 0;
@@ -606,6 +619,24 @@ export class FileGraphService {
 		);
 	}
 
+	private affectsActiveGraph(source: TFile, target: TFile): boolean {
+		if (
+			source.extension !== 'md' ||
+			target.extension !== 'md' ||
+			source.path === target.path
+		) {
+			return false;
+		}
+
+		const scope = getGraphScope(this.stateService.getActiveGraphName());
+		if (scope === 'all') {
+			return true;
+		}
+
+		const identities = this.getLocationNodeIdentities();
+		return identities.has(source.path) && identities.has(target.path);
+	}
+
 	private async setNodeConnectionInternal(
 		source: TFile,
 		target: TFile,
@@ -693,13 +724,8 @@ export class FileGraphService {
 			return false;
 		}
 
-		// Only changes within the snapshot scope affect its dirty flag.
-		const identities = this.getSnapshotNodeIdentities();
-		if (
-			target.extension === 'md' &&
-			identities.has(source.path) &&
-			identities.has(target.path)
-		) {
+		// Only changes within the active graph scope affect its dirty flag.
+		if (this.affectsActiveGraph(source, target)) {
 			await this.stateService.markGraphDirty();
 		}
 

@@ -83,7 +83,13 @@ async function setup(t, { names = [], activeName = null, graphDirty = false } = 
     const directory = await mkdtemp(join(tmpdir(), 'file-pilot-graph-ui-'));
     t.after(() => rm(directory, { recursive: true, force: true }));
     const storage = new FileGraphStorage(directory);
-    for (const name of names) await storage.saveGraph(name, snapshot);
+    for (const name of names) {
+        if (name === 'File Location') {
+            await storage.saveDefaultGraph(snapshot);
+        } else {
+            await storage.saveGraph(name, snapshot);
+        }
+    }
 
     const state = new PluginStateService(createFakeDataAdapter(
         makePluginData({ activeGraphName: activeName, graphDirty }),
@@ -108,7 +114,8 @@ async function setup(t, { names = [], activeName = null, graphDirty = false } = 
     const app = { workspace, openModals: new Set() };
     const graphService = {
         captures: 0,
-        async captureGraph() {
+        async captureGraph(scope) {
+            assert.equal(scope, 'all');
             this.captures++;
             return structuredClone(snapshot);
         },
@@ -251,6 +258,7 @@ test('saves, overwrites and saves as while refreshing both graph toolbars', asyn
     assert.deepEqual(await storage.listGraphs(), ['Graph A', 'Graph B']);
     assert.deepEqual(await storage.loadGraph('Graph A'), snapshot);
     assert.deepEqual(state.getGraphState(), { activeGraphName: 'Graph B', graphDirty: false });
+    assert.equal(graphService.captures, 3);
 });
 
 test('renames and deletes current or inactive snapshots without capturing graph relations', async t => {
@@ -504,4 +512,34 @@ test('reports a saved snapshot with failed state persistence without clearing di
     assert.match(Notice.messages.at(-1), /failed to update the graph state/);
     assert.ok(leaves.slice(0, 2).every(leaf => selector(leaf).text === 'Current graph: Active'));
     state.setGraphState = persist;
+});
+
+test('saves a complete custom snapshot from the active default graph without overwriting it', async t => {
+    const { leaves, app, storage, state, graphService } = await setup(t, {
+        names: ['File Location'], activeName: 'File Location',
+    });
+    const full = {
+        version: 1,
+        nodes: [{ path: 'A.md' }, { path: 'B.md' }, { path: 'Ordinary.md' }],
+        relations: { 0: [1, 2], 2: [1] },
+    };
+    graphService.captureGraph = async scope => {
+        assert.equal(scope, 'all');
+        assert.equal(state.activeOperation, 'save');
+        graphService.captures++;
+        return full;
+    };
+    button(leaves[0].view.containerEl, en.graphSave).click();
+    const modal = currentModal(app);
+    const select = descendants(modal.contentEl, el => el.tag === 'select')[0];
+    select.value = 'new';
+    select.dispatch('change');
+    inputName(modal, 'Custom');
+    button(modal.contentEl, en.graphSave).click();
+    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
+    await until(() => selector(leaves[1]).text === 'Current graph: Custom');
+    assert.equal(graphService.captures, 1);
+    assert.deepEqual(await storage.loadGraph('Custom'), full);
+    assert.deepEqual(await storage.loadGraph('File Location'), snapshot);
+    assert.deepEqual(state.getGraphState(), { activeGraphName: 'Custom', graphDirty: false });
 });

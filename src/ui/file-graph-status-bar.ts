@@ -426,7 +426,7 @@ export class FileGraphStatusBar extends Component {
 				);
 
 				const snapshot =
-					await this.graphService.captureGraph();
+					await this.graphService.captureGraph('all');
 
 				await this.validateSaveTarget(
 					name,

@@ -9,6 +9,7 @@ const jiti = createJiti(import.meta.url);
 const { FileGraphStorage } = await jiti.import('../../src/data/file-graph-storage.ts');
 const {
     DEFAULT_GRAPH_NAME,
+    getGraphScope,
     isDefaultGraphName,
     isGraphSnapshot,
 } = await jiti.import('../../src/data/file-graph-data.ts');
@@ -315,4 +316,13 @@ test('continues normal custom graph operations alongside the protected default g
     assert.deepEqual(await storage.listGraphs(), [DEFAULT_GRAPH_NAME]);
     assert.deepEqual(await storage.loadGraph(DEFAULT_GRAPH_NAME), snapshot);
     assert.deepEqual(await readdir(directory), ['File Location.json']);
+});
+
+test('derives the graph scope from the active name without persisting another field', () => {
+    for (const name of ['File Location', 'file location', 'FILE LOCATION']) {
+        assert.equal(getGraphScope(name), 'location');
+    }
+    for (const name of ['Saved', 'File Location Backup', null]) {
+        assert.equal(getGraphScope(name), 'all');
+    }
 });

@@ -5,6 +5,14 @@ export function isDefaultGraphName(name: string): boolean {
 	return name.toLowerCase() === DEFAULT_GRAPH_NAME.toLowerCase();
 }
 
+export type GraphScope = 'location' | 'all';
+
+export function getGraphScope(name: string | null): GraphScope {
+	return name !== null && isDefaultGraphName(name)
+		? 'location'
+		: 'all';
+}
+
 export interface GraphNodeIdentity {
 	path: string;
 	fileId?: string;
