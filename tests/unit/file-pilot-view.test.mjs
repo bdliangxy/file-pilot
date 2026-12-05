@@ -379,9 +379,10 @@ test('scan, Portal Note and graph feedback are shown in order', async () => {
         importedFolderCount: 2,
     };
     ui.view.filePilot.syncFiles = async () => ({
+        status: 'completed',
         scan: result,
         portal: { status: 'success', changed: true },
-        graph: { status: 'success', changed: false },
+        graph: { status: 'applied', changed: false },
     });
     await ui.view.onOpen();
     const scanButton = ui.view.rootSetting.controlEl.children[0];
@@ -420,9 +421,10 @@ test('scan feedback reports when the Portal Note tree is unchanged', async () =>
     const ui = setup();
 
     ui.view.filePilot.syncFiles = async () => ({
+        status: 'completed',
         scan: { importedCount: 0, importedFileCount: 0, importedFolderCount: 0 },
         portal: { status: 'success', changed: false },
-        graph: { status: 'success', changed: false },
+        graph: { status: 'applied', changed: false },
     });
 
     await ui.view.onOpen();
@@ -820,9 +822,10 @@ test('Summary events target the current FileRecord ID after a list rerender', as
 test('reports graph changes and skips graph feedback after a Portal Note failure', async () => {
     const ui = setup();
     let result = {
+        status: 'completed',
         scan: { importedCount: 0, importedFileCount: 0, importedFolderCount: 0 },
         portal: { status: 'success', changed: true },
-        graph: { status: 'success', changed: true },
+        graph: { status: 'applied', changed: true },
     };
     ui.view.filePilot.syncFiles = async () => result;
     await ui.view.onOpen();
@@ -846,6 +849,40 @@ test('reports graph changes and skips graph feedback after a Portal Note failure
     assert.deepEqual(Notice.messages.slice(3), [
         'No new files or folders imported',
         'Failed to update directory tree',
+    ]);
+    await ui.view.onClose();
+});
+
+test('cancelled sync restores the button without reporting completed work', async () => {
+    const ui = setup();
+    ui.view.filePilot.syncFiles = async () => ({ status: 'cancelled' });
+    await ui.view.onOpen();
+    Notice.messages.length = 0;
+    const button = ui.view.rootSetting.controlEl.children[0];
+    const originalText = button.text;
+    button.click();
+    await flush();
+    assert.deepEqual(Notice.messages, []);
+    assert.equal(button.disabled, false);
+    assert.equal(button.text, originalText);
+    await ui.view.onClose();
+});
+
+test('save-only sync does not report working graph changes', async () => {
+    const ui = setup();
+    ui.view.filePilot.syncFiles = async () => ({
+        status: 'completed',
+        scan: { importedCount: 0, importedFileCount: 0, importedFolderCount: 0 },
+        portal: { status: 'success', changed: false },
+        graph: { status: 'saved' },
+    });
+    await ui.view.onOpen();
+    Notice.messages.length = 0;
+    ui.view.rootSetting.controlEl.children[0].click();
+    await flush();
+    assert.deepEqual(Notice.messages, [
+        'No new files or folders imported',
+        'Directory tree is already up to date',
     ]);
     await ui.view.onClose();
 });

@@ -45,10 +45,15 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Main["FilePilotPlugin"] -->|"Initialize graph service; build, apply and capture graph"| Graph["FileGraphService"]
-    Main -->|"Initialize graph storage and load saved snapshots"| Storage["FileGraphStorage"]
-    Main -->|"Read graph state"| State
-    Main -->|"Resolve graph scope and compare directed relationships"| GraphData
+    Main["FilePilotPlugin"] -->|"Initialize graph service"| Graph["FileGraphService"]
+    Main -->|"Initialize graph storage"| Storage["FileGraphStorage"]
+    Main -->|"Prepare and synchronize location graph"| Workflow["FileGraphWorkflowService"]
+    Main -->|"Acquire sync operation lock"| State
+    Workflow -->|"Capture, build and apply graph"| Graph
+    Workflow -->|"Load and save graph snapshots"| Storage
+    Workflow -->|"Read and update graph state"| State
+    Workflow -->|"Resolve graph scope and compare directed relationships"| GraphData
+    Workflow -->|"Use PortalTreeNode"| PortalTree
     Main -->|"Register relation editor"| GraphMenu["ObsidianUI"]
     GraphMenu -->|"Open relation editor"| Modal["FileGraphRelationModal"]
     Main -->|"Manage and refresh graph toolbars"| Bars["FileGraphStatusBars"]

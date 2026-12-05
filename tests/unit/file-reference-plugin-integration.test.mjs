@@ -59,6 +59,9 @@ function makeApp() {
         async cachedRead(note) {
             return contents.get(note.path) ?? '';
         },
+        async read(note) {
+            return contents.get(note.path) ?? '';
+        },
         async process(note, updater) {
             const updated = updater(contents.get(note.path) ?? '');
             contents.set(note.path, updated);
@@ -125,6 +128,7 @@ async function setup(t, { records = [], scannedFileNames = [] } = {}) {
     };
     plugin.testStoredData = makePluginData({
         rootPath: root,
+        ignorePatterns: ['/.test-config/'],
         hideShadowNotesFlag: false,
         fileRecords: records,
     });
@@ -186,12 +190,13 @@ test('successful scan makes imported records searchable and no-op scans skip reb
 
     assert.equal(first.scan.importedCount, 1);
     assert.deepEqual(first.portal, { status: 'created' });
-    assert.deepEqual(first.graph, { status: 'success', changed: false });
+    assert.deepEqual(first.graph, { status: 'applied', changed: false });
     assert.equal(records.length, 1);
     assert.equal(lookup(plugin, records[0].id).kind, 'found');
     assert.equal(referenceService.resolveFileId(records[0].id)?.path, 'report.pdf');
     assert.deepEqual(rebuildCalls, [1]);
 
+    plugin.fileGraphService.captureGraph = async () => plugin.fileGraphStorage.loadGraph('File Location');
     const second = await plugin.syncFiles();
     assert.equal(second.scan.importedCount, 0);
     assert.deepEqual(second.portal, { status: 'success', changed: false });
@@ -281,9 +286,10 @@ test('full sync holds the same lock and tree through Portal Note and graph updat
             gate.release();
         }
         assert.deepEqual(await running, {
+            status: 'completed',
             scan: { importedCount: 1, importedFileCount: 1, importedFolderCount: 0 },
             portal: { status: 'success', changed: true },
-            graph: { status: 'success', changed: true },
+            graph: { status: 'applied', changed: true },
         });
         assert.deepEqual(calls, ['build', 'create', 'portal', 'graph-build', 'graph-apply']);
         assert.equal(plugin.stateService.activeOperation, null);
@@ -790,7 +796,7 @@ test('dirty graph checks skip storage and capture even for unbound graphs', asyn
     for (const name of ['File Location', 'Custom', null]) {
         await plugin.stateService.setGraphState(name, true);
         const before = structuredClone(plugin.testStoredData);
-        assert.deepEqual(await plugin.checkActiveGraphChanges(), { status: 'changed', name });
+        assert.deepEqual(await plugin.fileGraphWorkflowService.checkActiveGraphChanges(), { status: 'changed', name });
         assert.deepEqual(plugin.testStoredData, before);
         assert.deepEqual(plugin.stateService.getGraphState(), { activeGraphName: name, graphDirty: true });
     }
@@ -802,7 +808,7 @@ test('clean unbound graph checks skip storage and capture', async t => {
     plugin.fileGraphStorage.loadGraph = async () => assert.fail('Unbound check must not read storage');
     plugin.fileGraphService.captureGraph = async () => assert.fail('Unbound check must not capture notes');
     const before = structuredClone(plugin.testStoredData);
-    assert.deepEqual(await plugin.checkActiveGraphChanges(), { status: 'unbound' });
+    assert.deepEqual(await plugin.fileGraphWorkflowService.checkActiveGraphChanges(), { status: 'unbound' });
     assert.deepEqual(plugin.testStoredData, before);
 });
 
@@ -845,7 +851,7 @@ test('clean bound graph checks load the saved snapshot and capture the correct s
             current = snapshot;
             calls.length = 0;
             assert.deepEqual(
-                await plugin.stateService.runExclusive('sync', () => plugin.checkActiveGraphChanges()),
+                await plugin.stateService.runExclusive('sync', () => plugin.fileGraphWorkflowService.checkActiveGraphChanges()),
                 { status, name },
             );
             assert.deepEqual(calls, [['load', storageName], ['capture', scope]]);
@@ -864,7 +870,7 @@ test('clean graph check reports missing and corrupt snapshots without attempting
     await plugin.stateService.setGraphState(name, false);
     const before = structuredClone(plugin.testStoredData);
     plugin.fileGraphService.captureGraph = async () => assert.fail('Failed load must not capture notes');
-    const missing = await plugin.checkActiveGraphChanges();
+    const missing = await plugin.fileGraphWorkflowService.checkActiveGraphChanges();
     assert.equal(missing.status, 'failure');
     assert.equal(missing.name, name);
     assert.equal(missing.error.code, 'ENOENT');
@@ -872,7 +878,7 @@ test('clean graph check reports missing and corrupt snapshots without attempting
     const graphPath = path.join(root, plugin.manifest.dir, 'graphs', name + '.json');
     for (const content of ['{bad json', '{"version":2,"nodes":[],"relations":{}}']) {
         await writeFile(graphPath, content, 'utf8');
-        const result = await plugin.checkActiveGraphChanges();
+        const result = await plugin.fileGraphWorkflowService.checkActiveGraphChanges();
         assert.equal(result.status, 'failure');
         assert.equal(result.name, name);
         assert.equal(result.error.code, 'FILE_GRAPH_SNAPSHOT_INVALID');
@@ -890,17 +896,117 @@ test('graph check preserves capture and semantic comparison failures and leaves 
     const before = structuredClone(plugin.testStoredData);
     const failure = new Error('capture failed');
     plugin.fileGraphService.captureGraph = async () => { throw failure; };
-    assert.deepEqual(await plugin.checkActiveGraphChanges(), { status: 'failure', name, error: failure });
+    assert.deepEqual(await plugin.fileGraphWorkflowService.checkActiveGraphChanges(), { status: 'failure', name, error: failure });
     plugin.fileGraphService.captureGraph = async () => ({
         version: 1,
         nodes: [{ path: 'A.md', fileId: ID_A }, { path: 'B.md', fileId: ID_A }],
         relations: { 0: [1] },
     });
-    const ambiguous = await plugin.checkActiveGraphChanges();
+    const ambiguous = await plugin.fileGraphWorkflowService.checkActiveGraphChanges();
     assert.equal(ambiguous.status, 'failure');
     assert.equal(ambiguous.name, name);
     assert.equal(ambiguous.error.code, 'FILE_GRAPH_SNAPSHOT_INVALID');
     assert.deepEqual(plugin.testStoredData, before);
     assert.deepEqual(plugin.stateService.getGraphState(), { activeGraphName: name, graphDirty: false });
     assert.deepEqual(await plugin.fileGraphStorage.loadGraph(name), saved);
+});
+
+test('sync holds its lock while waiting for a dirty default decision and cancels without writes', async t => {
+    const { plugin, contents } = await setup(t, { scannedFileNames: ['report.pdf'] });
+    await plugin.stateService.setGraphState('File Location', true);
+    const before = structuredClone(plugin.testStoredData);
+    const notes = new Map(contents);
+    const gate = operationGate();
+    plugin.fileGraphService.captureGraph = async () => assert.fail('Dirty flag bypasses capture');
+    plugin.fileGraphStorage.loadGraph = async () => assert.fail('Dirty flag bypasses load');
+    const running = plugin.syncFiles(async name => {
+        assert.equal(name, 'File Location');
+        assert.equal(plugin.stateService.activeOperation, 'sync');
+        gate.markStarted();
+        await gate.pending;
+        return { action: 'cancel' };
+    });
+    try {
+        await gate.started;
+        assert.equal(plugin.stateService.activeOperation, 'sync');
+        for (const operation of ['sync', 'clear', 'settings', 'portal', 'save', 'switch', 'rename', 'delete', 'create', 'edit']) {
+            await assert.rejects(plugin.stateService.runExclusive(operation, async () => assert.fail('Competing operation ran')),
+                { code: 'PLUGIN_OPERATION_IN_PROGRESS' });
+        }
+        assert.deepEqual(plugin.testStoredData, before);
+        assert.deepEqual(contents, notes);
+        gate.release();
+        assert.deepEqual(await running, { status: 'cancelled' });
+        assert.deepEqual(plugin.testStoredData, before);
+        assert.deepEqual(contents, notes);
+        assert.deepEqual(await plugin.fileGraphStorage.listGraphs(), []);
+        assert.equal(plugin.stateService.activeOperation, null);
+        assert.deepEqual(await plugin.syncFiles(), { status: 'cancelled' });
+    } finally {
+        gate.release();
+        await running;
+    }
+});
+
+test('sync saves a dirty default working graph as custom before scanning and preserves its relations', async t => {
+    const { plugin } = await setup(t, { scannedFileNames: ['report.pdf'] });
+    await plugin.stateService.setGraphState('File Location', true);
+    const snapshot = { version: 1, nodes: [{ path: 'A.md' }, { path: 'B.md' }], relations: { 0: [1] } };
+    const calls = [];
+    plugin.fileGraphService.captureGraph = async scope => {
+        assert.equal(scope, 'all');
+        assert.equal(plugin.stateService.activeOperation, 'sync');
+        assert.equal(plugin.stateService.getFileRecordCount(), 0);
+        calls.push('capture');
+        return snapshot;
+    };
+    const create = plugin.portalNoteService.createPortalNote.bind(plugin.portalNoteService);
+    plugin.portalNoteService.createPortalNote = async tree => {
+        assert.deepEqual(plugin.stateService.getGraphState(), { activeGraphName: 'Backup', graphDirty: false });
+        assert.deepEqual(await plugin.fileGraphStorage.loadGraph('Backup'), snapshot);
+        calls.push('portal');
+        return create(tree);
+    };
+    plugin.fileGraphService.applyLocationGraph = async () => assert.fail('Custom working graph must be preserved');
+    const result = await plugin.syncFiles(async () => ({ action: 'save-as', name: 'Backup' }));
+    assert.equal(result.status, 'completed');
+    assert.equal(result.scan.importedCount, 1);
+    assert.deepEqual(result.graph, { status: 'saved' });
+    assert.deepEqual(calls, ['capture', 'portal']);
+    assert.deepEqual(await plugin.fileGraphStorage.loadGraph('Backup'), snapshot);
+    assert.equal(Object.keys((await plugin.fileGraphStorage.loadGraph('File Location')).relations).length, 1);
+    assert.equal(plugin.stateService.activeOperation, null);
+});
+
+test('discard decision applies new default and clears dirty while preserving the operation lock', async t => {
+    const { plugin } = await setup(t, { scannedFileNames: ['report.pdf'] });
+    await plugin.stateService.setGraphState('File Location', true);
+    plugin.fileGraphService.captureGraph = async () => assert.fail('Dirty discard must not capture');
+    plugin.fileGraphService.applyLocationGraph = async plan => {
+        assert.equal(plugin.stateService.activeOperation, 'sync');
+        assert.equal(plugin.stateService.getGraphState().graphDirty, true);
+        assert.deepEqual(await plugin.fileGraphStorage.loadGraph('File Location'), plan.snapshot);
+        return { updatedNoteCount: 1, unchangedNoteCount: 0 };
+    };
+    const result = await plugin.syncFiles(async () => ({ action: 'discard' }));
+    assert.equal(result.status, 'completed');
+    assert.deepEqual(result.graph, { status: 'applied', changed: true });
+    assert.deepEqual(plugin.stateService.getGraphState(), { activeGraphName: 'File Location', graphDirty: false });
+    assert.equal(plugin.stateService.activeOperation, null);
+});
+
+test('sync preflight failure aborts before scanning and releases lock', async t => {
+    const { plugin, contents } = await setup(t, { scannedFileNames: ['report.pdf'] });
+    await plugin.stateService.setGraphState('File Location', false);
+    const before = structuredClone(plugin.testStoredData);
+    const notes = new Map(contents);
+    await assert.rejects(plugin.syncFiles(), { code: 'ENOENT' });
+    assert.deepEqual(plugin.testStoredData, before);
+    assert.deepEqual(contents, notes);
+    assert.equal(plugin.stateService.activeOperation, null);
+    await plugin.stateService.setGraphState('File Location', true);
+    const failure = new Error('resolver failure');
+    await assert.rejects(plugin.syncFiles(async () => { throw failure; }), error => error === failure);
+    assert.equal(plugin.stateService.getFileRecordCount(), 0);
+    assert.equal(plugin.stateService.activeOperation, null);
 });

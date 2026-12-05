@@ -191,7 +191,11 @@ export class FilePilotView extends ItemView {
 					button.setButtonText(t('scanning'));
 
 					try {
-						const { scan, portal, graph } = await this.filePilot.syncFiles();
+						const result = await this.filePilot.syncFiles();
+						if (result.status === 'cancelled') {
+							return;
+						}
+						const { scan, portal, graph } = result;
 
 						if (scan.importedCount > 0) {
 							new Notice(t('scanCompleted', {
@@ -210,7 +214,9 @@ export class FilePilotView extends ItemView {
 							showPortalNoteFeedback(portal);
 						}
 
-						if (graph.status !== 'skipped') {
+						if (graph.status === 'applied') {
+							showFileGraphFeedback({ status: 'success', changed: graph.changed });
+						} else if (graph.status === 'failure') {
 							showFileGraphFeedback(graph);
 						}
 					} catch (error) {

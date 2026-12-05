@@ -35,23 +35,25 @@ import {
 } from './ui/file-reference-suggest';
 import { PortalNoteService } from './core/portal-note-service';
 import { showPortalNoteFeedback, type PortalNoteFeedback } from './utils/portal-note-utils';
-import type { FileGraphFeedback } from './utils/file-graph-utils';
 import { FileGraphService } from './core/file-graph-service';
 import { FileGraphStorage } from './data/file-graph-storage';
-import { DEFAULT_GRAPH_NAME, areGraphRelationsEqual, getGraphScope } from './data/file-graph-data';
+import {
+	FileGraphWorkflowService,
+	type GraphSyncDecisionResolver,
+	type LocationGraphSyncFeedback,
+} from './core/file-graph-workflow-service';
 import { FileGraphStatusBars } from './ui/file-graph-status-bar';
 
-export interface FullSyncResult {
+export interface CompletedSyncResult {
+	status: 'completed';
 	scan: SyncResult;
 	portal: PortalNoteFeedback | { status: 'created' };
-	graph: FileGraphFeedback | { status: 'skipped' };
+	graph: LocationGraphSyncFeedback | { status: 'skipped' };
 }
 
-export type GraphChangeCheckResult =
-	| { status: 'unchanged'; name: string }
-	| { status: 'changed'; name: string | null }
-	| { status: 'unbound' }
-	| { status: 'failure'; name: string; error: unknown };
+export type FullSyncResult =
+	| { status: 'cancelled' }
+	| CompletedSyncResult;
 
 export default class FilePilotPlugin extends Plugin {
 	// The state service owns plugin settings and FileRecord data.
@@ -67,6 +69,7 @@ export default class FilePilotPlugin extends Plugin {
 	public portalNoteService!: PortalNoteService;
 	public fileGraphService!: FileGraphService;
 	public fileGraphStorage!: FileGraphStorage;
+	public fileGraphWorkflowService!: FileGraphWorkflowService;
 	private fileGraphStatusBars?: FileGraphStatusBars;
 
 	async onload(): Promise<void> {
@@ -135,6 +138,11 @@ export default class FilePilotPlugin extends Plugin {
 				pluginDirectory,
 				'graphs',
 			),
+		);
+		this.fileGraphWorkflowService = new FileGraphWorkflowService(
+			this.fileGraphService,
+			this.fileGraphStorage,
+			this.stateService,
 		);
 		this.fileGraphStatusBars = new FileGraphStatusBars(
 			this.app,
@@ -330,84 +338,63 @@ export default class FilePilotPlugin extends Plugin {
 		);
 	}
 
+	async syncFiles(
+		resolveGraphChanges?: GraphSyncDecisionResolver,
+	): Promise<FullSyncResult> {
+		return this.stateService.runExclusive('sync', async () => {
+			try {
+				const preparation = await this.fileGraphWorkflowService
+					.prepareLocationGraphSync(resolveGraphChanges);
+				if (preparation.status === 'cancelled') {
+					return { status: 'cancelled' };
+				}
+
+				return await this.syncFilesInternal(preparation.shouldApply);
+			} finally {
+				this.fileGraphStatusBars?.refresh();
+			}
+		});
+	}
+
 	/**
-	 * Check for unsaved graph changes, using the dirty flag before reading notes.
-	 * The calling operation owns the exclusive lock.
+	 * Run an approved synchronization while the caller holds the sync lock.
 	 */
-	async checkActiveGraphChanges(): Promise<GraphChangeCheckResult> {
-		const state = this.stateService.getGraphState();
-		const name = state.activeGraphName;
+	private async syncFilesInternal(
+		shouldApply: boolean,
+	): Promise<CompletedSyncResult> {
+		const scan = await this.fileSyncService.syncFiles(
+			this.stateService.getFileScope(),
+		);
 
-		if (state.graphDirty) {
-			return { status: 'changed', name };
-		}
-
-		if (name === null) {
-			return { status: 'unbound' };
+		// Rebuild references after new FileRecords are persisted.
+		if (scan.importedCount > 0) {
+			this.rebuildFileReferenceIndex();
 		}
 
 		try {
-			const scope = getGraphScope(name);
-			const saved = await this.fileGraphStorage.loadGraph(
-				scope === 'location' ? DEFAULT_GRAPH_NAME : name,
-			);
-			const current = await this.fileGraphService.captureGraph(scope);
-
-			return {
-				status: areGraphRelationsEqual(saved, current)
-					? 'unchanged'
-					: 'changed',
-				name,
-			};
-		} catch (error) {
-			return { status: 'failure', name, error };
-		}
-	}
-
-	async syncFiles(): Promise<FullSyncResult> {
-		return this.stateService.runExclusive('sync', async () => {
-			const scan = await this.fileSyncService.syncFiles(
-				this.stateService.getFileScope(),
-			);
-
-			// Rebuild references after new FileRecords are persisted.
-			if (scan.importedCount > 0) {
-				this.rebuildFileReferenceIndex();
-			}
-
-			try {
-				const tree = this.portalNoteService.buildCurrentPortalTree();
-				const created = await this.portalNoteService.createPortalNote(tree);
-				const portal: FullSyncResult['portal'] = created
-					? { status: 'created' }
-					: {
-						status: 'success',
-						changed: await this.portalNoteService.syncPortalNote(tree),
-					};
-
-				// Update the graph only after the Portal Note succeeds.
-				try {
-					const plan = this.fileGraphService.buildLocationGraph(tree);
-					const result = await this.fileGraphService.applyLocationGraph(plan);
-					return {
-						scan,
-						portal,
-						graph: {
-							status: 'success',
-							changed: result.updatedNoteCount > 0,
-						},
-					};
-				} catch (error) {
-					return { scan, portal, graph: { status: 'failure', error } };
-				}
-			} catch (error) {
-				return {
-					scan,
-					portal: { status: 'failure', error },
-					graph: { status: 'skipped' },
+			const tree = this.portalNoteService.buildCurrentPortalTree();
+			const created = await this.portalNoteService.createPortalNote(tree);
+			const portal: CompletedSyncResult['portal'] = created
+				? { status: 'created' }
+				: {
+					status: 'success',
+					changed: await this.portalNoteService.syncPortalNote(tree),
 				};
-			}
-		});
+
+			// Update the graph only after the Portal Note succeeds.
+			const graph = await this.fileGraphWorkflowService.syncLocationGraph(
+				tree,
+				shouldApply,
+			);
+			return { status: 'completed', scan, portal, graph };
+		} catch (error) {
+			return {
+				status: 'completed',
+				scan,
+				portal: { status: 'failure', error },
+				graph: { status: 'skipped' },
+			};
+		}
 	}
 
 	refreshViewRootPath(): void {

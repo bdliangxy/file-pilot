@@ -1,4 +1,5 @@
 export { getLanguage } from './obsidian.mjs';
+export { getFrontMatterInfo, parseYaml, parseLinktext } from './file-graph-obsidian.mjs';
 export {
     Notice, Setting, setIcon, ItemView, WorkspaceLeaf,
     Modal, FuzzySuggestModal, setTooltip,
