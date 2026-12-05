@@ -172,7 +172,7 @@ test('onload indexes persisted FileRecords before any scan', async (t) => {
 
 test('successful scan makes imported records searchable and no-op scans skip rebuilding', async (t) => {
     const { plugin } = await setup(t, { scannedFileNames: ['report.pdf'] });
-    plugin.fileGraphService.syncLocationGraph = async () => ({ updatedNoteCount: 0, unchangedNoteCount: 0 });
+    plugin.fileGraphService.applyLocationGraph = async () => ({ updatedNoteCount: 0, unchangedNoteCount: 0 });
     const rebuildCalls = [];
     const referenceService = plugin.fileReferenceService;
     const originalRebuild = referenceService.rebuildReferenceIndex.bind(referenceService);
@@ -250,9 +250,17 @@ test('full sync holds the same lock and tree through Portal Note and graph updat
         await portalGate.pending;
         return true;
     };
-    plugin.fileGraphService.syncLocationGraph = async value => {
+    const plan = { portalPath: 'Project.md', snapshot: { version: 1, nodes: [], relations: {} } };
+    plugin.fileGraphService.buildLocationGraph = value => {
         assert.strictEqual(value, tree);
-        calls.push('graph');
+        assert.equal(plugin.stateService.activeOperation, 'sync');
+        calls.push('graph-build');
+        return plan;
+    };
+    plugin.fileGraphService.applyLocationGraph = async value => {
+        assert.strictEqual(value, plan);
+        assert.equal(plugin.stateService.activeOperation, 'sync');
+        calls.push('graph-apply');
         graphGate.markStarted();
         await graphGate.pending;
         return { updatedNoteCount: 1, unchangedNoteCount: 0 };
@@ -277,7 +285,7 @@ test('full sync holds the same lock and tree through Portal Note and graph updat
             portal: { status: 'success', changed: true },
             graph: { status: 'success', changed: true },
         });
-        assert.deepEqual(calls, ['build', 'create', 'portal', 'graph']);
+        assert.deepEqual(calls, ['build', 'create', 'portal', 'graph-build', 'graph-apply']);
         assert.equal(plugin.stateService.activeOperation, null);
     } finally {
         portalGate.release();
@@ -290,9 +298,15 @@ test('Portal Note failure skips graph updates while graph failure preserves comp
     const { plugin } = await setup(t, { scannedFileNames: ['report.pdf'] });
     const portalError = new Error('portal failure');
     const graphError = new Error('graph failure');
+    let buildCalls = 0;
     let graphCalls = 0;
+    const build = plugin.fileGraphService.buildLocationGraph.bind(plugin.fileGraphService);
     plugin.portalNoteService.createPortalNote = async () => { throw portalError; };
-    plugin.fileGraphService.syncLocationGraph = async () => {
+    plugin.fileGraphService.buildLocationGraph = tree => {
+        buildCalls++;
+        return build(tree);
+    };
+    plugin.fileGraphService.applyLocationGraph = async () => {
         graphCalls++;
         throw graphError;
     };
@@ -301,6 +315,7 @@ test('Portal Note failure skips graph updates while graph failure preserves comp
     assert.deepEqual(first.portal, { status: 'failure', error: portalError });
     assert.deepEqual(first.graph, { status: 'skipped' });
     assert.equal(graphCalls, 0);
+    assert.equal(buildCalls, 0);
     assert.equal(plugin.stateService.getFileRecordCount(), 1);
     assert.equal(plugin.stateService.activeOperation, null);
 
@@ -310,6 +325,7 @@ test('Portal Note failure skips graph updates while graph failure preserves comp
     assert.deepEqual(second.portal, { status: 'created' });
     assert.deepEqual(second.graph, { status: 'failure', error: graphError });
     assert.equal(graphCalls, 1);
+    assert.equal(buildCalls, 1);
     assert.equal(plugin.stateService.activeOperation, null);
 });
 
@@ -749,4 +765,20 @@ test('clearUserData permits an idle graph action dialog but rejects running grap
     assert.equal(plugin.stateService.activeOperation, null);
     assert.equal(app.openModals.size, 1);
     [...app.openModals][0].close();
+});
+
+test('location graph build failure skips application and preserves completed synchronization stages', async t => {
+    const { plugin } = await setup(t, { scannedFileNames: ['report.pdf'] });
+    const failure = new Error('location build failed');
+    plugin.fileGraphService.buildLocationGraph = () => {
+        assert.equal(plugin.stateService.activeOperation, 'sync');
+        throw failure;
+    };
+    plugin.fileGraphService.applyLocationGraph = async () => assert.fail('Application must not run after build failure');
+    const result = await plugin.syncFiles();
+    assert.equal(result.scan.importedCount, 1);
+    assert.deepEqual(result.portal, { status: 'created' });
+    assert.deepEqual(result.graph, { status: 'failure', error: failure });
+    assert.equal(plugin.stateService.getFileRecordCount(), 1);
+    assert.equal(plugin.stateService.activeOperation, null);
 });

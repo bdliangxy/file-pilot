@@ -15,12 +15,18 @@ import { collectPortalTreeRelations } from '../utils/file-graph-utils';
 import {
 	GRAPH_SNAPSHOT_VERSION,
 	getGraphScope,
+	isGraphSnapshot,
 	type GraphNodeIdentity,
 	type GraphScope,
 	type GraphSnapshot,
 } from '../data/file-graph-data';
 
 const GRAPH_LINKS_PROPERTY = 'file-pilot-links';
+
+export interface LocationGraphPlan {
+	snapshot: GraphSnapshot;
+	portalPath: string;
+}
 
 export interface LocationGraphSyncResult {
 	updatedNoteCount: number;
@@ -47,11 +53,6 @@ export interface GraphNodeConnections {
 	incoming: GraphConnection[];
 	/** Notes that the current node links to. */
 	outgoing: GraphConnection[];
-}
-
-interface NoteLinksUpdate {
-	note: TFile;
-	targets: FileRecord[];
 }
 
 export class FileGraphService {
@@ -353,32 +354,89 @@ export class FileGraphService {
 	}
 
 	/**
-	 * Synchronize physical file relationships to Obsidian Properties.
+	 * Build the location graph from the supplied tree without reading or writing notes.
 	 * The Portal Note represents the virtual root.
 	 */
-	async syncLocationGraph(
-		tree: PortalTreeNode,
-	): Promise<LocationGraphSyncResult> {
+	buildLocationGraph(tree: PortalTreeNode): LocationGraphPlan {
 		const relations = collectPortalTreeRelations(tree);
-
-		// Extract all FileRecords from the Portal Tree relationships.
-		// Keep FileRecords from the same tree snapshot instead of reading StateService.
-		const records = relations.map(
-			relation => relation.childRecord,
-		);
 		const portalPath = this.getPortalNotePath();
+		const nodes: GraphNodeIdentity[] = relations.length === 0
+			? []
+			: [{ path: portalPath }];
+		const nodeIndices = new Map<string, number>();
+		const graphRelations: Record<number, number[]> = {};
 
-		const portalEntry = this.app.vault.getAbstractFileByPath(
-			portalPath,
-		);
+		for (const { childRecord: record } of relations) {
+			if (nodeIndices.has(record.id)) {
+				throw new FilePilotError(
+					'FILE_GRAPH_SNAPSHOT_INVALID',
+					`Duplicate location graph record: ${record.id}`,
+				);
+			}
+			nodeIndices.set(record.id, nodes.length);
+			nodes.push({
+				path: record.shadowNotePath,
+				fileId: record.id,
+			});
+		}
 
+		for (const relation of relations) {
+			const source = relation.parentRecordId === null
+				? 0
+				: nodeIndices.get(relation.parentRecordId);
+			const target = nodeIndices.get(relation.childRecord.id);
+			if (source === undefined || target === undefined) {
+				throw new FilePilotError(
+					'FILE_GRAPH_RECORD_MISSING',
+					`Graph record not found: ${relation.childRecord.id}`,
+				);
+			}
+			(graphRelations[source] ??= []).push(target);
+		}
+
+		const snapshot: GraphSnapshot = {
+			version: GRAPH_SNAPSHOT_VERSION,
+			nodes,
+			relations: graphRelations,
+		};
+		if (!isGraphSnapshot(snapshot)) {
+			throw new FilePilotError(
+				'FILE_GRAPH_SNAPSHOT_INVALID',
+				'Invalid location graph snapshot',
+			);
+		}
+
+		return { snapshot, portalPath };
+	}
+
+	/**
+	 * Apply a location graph plan to the notes used by its tree snapshot.
+	 * The calling operation owns the exclusive lock.
+	 */
+	async applyLocationGraph(plan: LocationGraphPlan): Promise<LocationGraphSyncResult> {
+		const { snapshot, portalPath } = plan;
+		if (
+			!isGraphSnapshot(snapshot) ||
+			portalPath.trim().length === 0 ||
+			(snapshot.nodes.length > 0 && (
+				snapshot.nodes[0]?.path !== portalPath ||
+				snapshot.nodes[0]?.fileId !== undefined ||
+				snapshot.nodes.slice(1).some(node => node.fileId === undefined)
+			))
+		) {
+			throw new FilePilotError(
+				'FILE_GRAPH_SNAPSHOT_INVALID',
+				'Invalid location graph plan',
+			);
+		}
+
+		const portalEntry = this.app.vault.getAbstractFileByPath(portalPath);
 		if (portalEntry === null) {
 			throw new FilePilotError(
 				'PORTAL_NOTE_NOT_FOUND',
 				`Portal Note not found: ${portalPath}`,
 			);
 		}
-
 		if (!(portalEntry instanceof TFile)) {
 			throw new FilePilotError(
 				'PORTAL_NOTE_PATH_OCCUPIED',
@@ -386,107 +444,48 @@ export class FileGraphService {
 			);
 		}
 
-		// Resolve every managed note before modifying any Properties.
-		const notesById = new Map<string, TFile>();
-
-		for (const record of records) {
-			const note = this.app.vault.getFileByPath(
-				record.shadowNotePath,
-			);
-
+		// Resolve every note before modifying any Properties.
+		// Include the Portal Note even when the snapshot is empty.
+		const notes: TFile[] = [portalEntry];
+		for (const identity of snapshot.nodes.slice(1)) {
+			const note = this.app.vault.getFileByPath(identity.path);
 			if (note === null) {
 				throw new FilePilotError(
 					'SHADOW_NOTE_NOT_FOUND',
-					`Shadow Note not found: ${record.shadowNotePath}`,
+					`Shadow Note not found: ${identity.path}`,
 				);
 			}
-
-			notesById.set(record.id, note);
-		}
-		// Store the top-level files and folders that a Portal Note should link to.
-		const portalTargets: FileRecord[] = [];
-		// Store the direct child nodes that each FileRecord should link to.
-		const targetsByParentId = new Map<string, FileRecord[]>();
-
-		// Initialize every FileRecord, including leaf nodes.
-		for (const record of records) {
-			targetsByParentId.set(record.id, []);
+			notes.push(note);
 		}
 
-		for (const relation of relations) {
-			if (relation.parentRecordId === null) {
-				portalTargets.push(relation.childRecord);
-				continue;
-			}
-
-			const targets = targetsByParentId.get(
-				relation.parentRecordId,
-			);
-
-			if (targets === undefined) {
-				throw new FilePilotError(
-					'FILE_GRAPH_RECORD_MISSING',
-					`Graph parent not found: ${relation.parentRecordId}`,
-				);
-			}
-
-			targets.push(relation.childRecord);
-		}
-
-		const updates: NoteLinksUpdate[] = [
-			{
-				note: portalEntry,
-				targets: portalTargets,
-			},
-		];
-
-		for (const record of records) {
-			const note = notesById.get(record.id);
-			const targets = targetsByParentId.get(record.id);
-
-			if (note === undefined || targets === undefined) {
-				throw new FilePilotError(
-					'FILE_GRAPH_RECORD_MISSING',
-					`Graph record not found: ${record.id}`,
-				);
-			}
-
-			updates.push({ note, targets });
-		}
-
-		// Use the same FileRecord snapshot for both the desired links and their scope.
-		const snapshotPaths = new Set(this.getLocationNodeIdentities(records).keys());
-
+		// Derive the update scope from the same plan as the desired relationships.
+		const snapshotPaths = new Set(notes.map(note => note.path));
 		let updatedNoteCount = 0;
 		let unchangedNoteCount = 0;
 
-		for (const update of updates) {
-			const links = update.targets.map((record) => {
-				const target = notesById.get(record.id);
-
+		for (const [index, note] of notes.entries()) {
+			// Visit leaf nodes as well to remove obsolete scoped links.
+			const links = (snapshot.relations[index] ?? []).map(targetIndex => {
+				const target = notes[targetIndex];
 				if (target === undefined) {
 					throw new FilePilotError(
-						'SHADOW_NOTE_NOT_FOUND',
-						`Shadow Note not found: ${record.shadowNotePath}`,
+						'FILE_GRAPH_SNAPSHOT_INVALID',
+						`Invalid location graph target: ${targetIndex}`,
 					);
 				}
-
-				const linktext =
-					this.app.metadataCache.fileToLinktext(
-						target,
-						update.note.path,
-						true,
-					);
-
+				const linktext = this.app.metadataCache.fileToLinktext(
+					target,
+					note.path,
+					true,
+				);
 				return `[[${linktext}]]`;
 			});
 
 			const changed = await this.updateNoteLinks(
-				update.note,
+				note,
 				links,
 				snapshotPaths,
 			);
-
 			if (changed) {
 				updatedNoteCount++;
 			} else {
@@ -494,10 +493,7 @@ export class FileGraphService {
 			}
 		}
 
-		return {
-			updatedNoteCount,
-			unchangedNoteCount,
-		};
+		return { updatedNoteCount, unchangedNoteCount };
 	}
 
 	/**

@@ -45,7 +45,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Main["FilePilotPlugin"] -->|"Initialize and synchronize graph"| Graph["FileGraphService"]
+    Main["FilePilotPlugin"] -->|"Initialize graph service; build and apply location graph"| Graph["FileGraphService"]
     Main -->|"Initialize graph storage"| Storage["FileGraphStorage"]
     Main -->|"Register relation editor"| GraphMenu["ObsidianUI"]
     GraphMenu -->|"Open relation editor"| Modal["FileGraphRelationModal"]
@@ -55,7 +55,7 @@ flowchart TD
     Bar -->|"Capture complete File Pilot graph"| Graph
     Bar -->|"List, save, rename and delete snapshots"| Storage
     Bar -->|"Read and update graph state under operation lock"| State["PluginStateService"]
-    Graph -->|"Resolve graph scope and build snapshots"| GraphData["FileGraphData"]
+    Graph -->|"Resolve graph scope; build and validate snapshots"| GraphData["FileGraphData"]
     Storage -->|"Validate snapshots and identify reserved default graph name"| GraphData
 
     Modal -->|"Query and edit Vault note connections"| Graph

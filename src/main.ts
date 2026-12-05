@@ -346,7 +346,8 @@ export default class FilePilotPlugin extends Plugin {
 
 				// Update the graph only after the Portal Note succeeds.
 				try {
-					const result = await this.fileGraphService.syncLocationGraph(tree);
+					const plan = this.fileGraphService.buildLocationGraph(tree);
+					const result = await this.fileGraphService.applyLocationGraph(plan);
 					return {
 						scan,
 						portal,
