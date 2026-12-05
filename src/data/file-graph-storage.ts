@@ -12,6 +12,8 @@ import { randomUUID } from 'node:crypto';
 
 import { FilePilotError } from '../error';
 import {
+	DEFAULT_GRAPH_NAME,
+	isDefaultGraphName,
 	isGraphSnapshot,
 	type GraphSnapshot,
 } from './file-graph-data';
@@ -22,6 +24,21 @@ export class FileGraphStorage {
 	) { }
 
 	async saveGraph(
+		name: string,
+		snapshot: GraphSnapshot,
+	): Promise<void> {
+		this.assertCustomGraphName(name);
+		await this.writeGraph(name, snapshot);
+	}
+
+	/**
+	 * Save or replace the system-managed location graph.
+	 */
+	async saveDefaultGraph(snapshot: GraphSnapshot): Promise<void> {
+		await this.writeGraph(DEFAULT_GRAPH_NAME, snapshot);
+	}
+
+	private async writeGraph(
 		name: string,
 		snapshot: GraphSnapshot,
 	): Promise<void> {
@@ -132,6 +149,7 @@ export class FileGraphStorage {
 		name: string,
 		excludedName?: string,
 	): Promise<void> {
+		this.assertCustomGraphName(name);
 		this.getGraphPath(name);
 
 		const names = await this.listGraphs();
@@ -152,6 +170,7 @@ export class FileGraphStorage {
 	async deleteGraph(
 		name: string,
 	): Promise<boolean> {
+		this.assertCustomGraphName(name);
 		const filePath = this.getGraphPath(name);
 
 		try {
@@ -170,6 +189,8 @@ export class FileGraphStorage {
 		oldName: string,
 		newName: string,
 	): Promise<void> {
+		this.assertCustomGraphName(oldName);
+		this.assertCustomGraphName(newName);
 		const oldPath = this.getGraphPath(oldName);
 		const newPath = this.getGraphPath(newName);
 
@@ -179,6 +200,15 @@ export class FileGraphStorage {
 		);
 
 		await rename(oldPath, newPath);
+	}
+
+	private assertCustomGraphName(name: string): void {
+		if (isDefaultGraphName(name)) {
+			throw new FilePilotError(
+				'FILE_GRAPH_DEFAULT_PROTECTED',
+				`Default graph is protected: ${name}`,
+			);
+		}
 	}
 
 	private getGraphPath(name: string): string {

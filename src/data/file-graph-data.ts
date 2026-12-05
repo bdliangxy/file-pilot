@@ -1,4 +1,9 @@
 export const GRAPH_SNAPSHOT_VERSION = 1;
+export const DEFAULT_GRAPH_NAME = 'File Location';
+
+export function isDefaultGraphName(name: string): boolean {
+	return name.toLowerCase() === DEFAULT_GRAPH_NAME.toLowerCase();
+}
 
 export interface GraphNodeIdentity {
 	path: string;

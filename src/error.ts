@@ -20,6 +20,7 @@ export type FilePilotErrorCode =
 	| 'FILE_GRAPH_INVALID_NOTE_TYPE'
 	| 'FILE_GRAPH_NAME_INVALID'//Invalid graph filename
 	| 'FILE_GRAPH_NAME_EXISTS'
+	| 'FILE_GRAPH_DEFAULT_PROTECTED'
 	| 'FILE_GRAPH_SNAPSHOT_INVALID';//Invalid graph data format
 
 export class FilePilotError extends Error {

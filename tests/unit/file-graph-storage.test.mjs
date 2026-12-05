@@ -7,7 +7,11 @@ import { createJiti } from 'jiti';
 
 const jiti = createJiti(import.meta.url);
 const { FileGraphStorage } = await jiti.import('../../src/data/file-graph-storage.ts');
-const { isGraphSnapshot } = await jiti.import('../../src/data/file-graph-data.ts');
+const {
+    DEFAULT_GRAPH_NAME,
+    isDefaultGraphName,
+    isGraphSnapshot,
+} = await jiti.import('../../src/data/file-graph-data.ts');
 
 const snapshot = {
     version: 1,
@@ -188,4 +192,127 @@ test('validates both rename paths and rejects missing source files', async t => 
     await assert.rejects(storage.renameGraph('Missing', 'Valid'), { code: 'ENOENT' });
     assert.deepEqual(await storage.listGraphs(), ['Original']);
     assert.deepEqual(await storage.loadGraph('Original'), snapshot);
+});
+
+test('recognizes the reserved default graph name case-insensitively', () => {
+    assert.equal(DEFAULT_GRAPH_NAME, 'File Location');
+    for (const name of ['File Location', 'file location', 'FILE LOCATION', 'File location']) {
+        assert.equal(isDefaultGraphName(name), true);
+    }
+    for (const name of ['', 'Project', 'File Location Backup', 'File Location2']) {
+        assert.equal(isDefaultGraphName(name), false);
+    }
+});
+
+test('saves the default graph at the fixed path and exposes it through normal read APIs', async t => {
+    const { storage, directory } = await createFixture(t);
+    assert.equal(storage.isValidGraphName(DEFAULT_GRAPH_NAME), true);
+    await storage.saveDefaultGraph(snapshot);
+    assert.deepEqual(await storage.loadGraph(DEFAULT_GRAPH_NAME), snapshot);
+    assert.deepEqual(await storage.listGraphs(), [DEFAULT_GRAPH_NAME]);
+    assert.deepEqual(await readdir(directory), ['File Location.json']);
+    assert.deepEqual(JSON.parse(await readFile(join(directory, 'File Location.json'), 'utf8')), snapshot);
+});
+
+test('replaces the default graph without affecting a custom graph or leaving temporary files', async t => {
+    const { storage, directory } = await createFixture(t);
+    const empty = { version: 1, nodes: [], relations: {} };
+    await storage.saveDefaultGraph(snapshot);
+    await storage.saveGraph('Project', snapshot);
+    const original = await readFile(join(directory, 'Project.json'), 'utf8');
+
+    await storage.saveDefaultGraph(empty);
+
+    assert.deepEqual(await storage.loadGraph(DEFAULT_GRAPH_NAME), empty);
+    assert.deepEqual(await storage.loadGraph('Project'), snapshot);
+    assert.equal(await readFile(join(directory, 'Project.json'), 'utf8'), original);
+    assert.deepEqual((await readdir(directory)).sort(), ['File Location.json', 'Project.json']);
+});
+
+test('reserves the default name before any graph file or directory exists', async t => {
+    const { storage, root } = await createFixture(t);
+    const expected = { code: 'FILE_GRAPH_DEFAULT_PROTECTED' };
+    for (const name of ['File Location', 'file location', 'FILE LOCATION', 'File location']) {
+        await assert.rejects(storage.saveGraph(name, snapshot), expected);
+        await assert.rejects(storage.assertGraphNameAvailable(name), expected);
+        await assert.rejects(storage.assertGraphNameAvailable(name, name), expected);
+        await assert.rejects(storage.deleteGraph(name), expected);
+        await assert.rejects(storage.renameGraph(name, 'Custom'), expected);
+        await assert.rejects(storage.renameGraph('Missing', name), expected);
+        assert.deepEqual(await readdir(root), []);
+    }
+    assert.deepEqual(await storage.listGraphs(), []);
+});
+
+test('rejects all user mutations of an existing default graph without modifying either snapshot', async t => {
+    const { storage, directory } = await createFixture(t);
+    const empty = { version: 1, nodes: [], relations: {} };
+    await storage.saveDefaultGraph(snapshot);
+    await storage.saveGraph('Custom', empty);
+    const defaultPath = join(directory, 'File Location.json');
+    const customPath = join(directory, 'Custom.json');
+    const originalDefault = await readFile(defaultPath, 'utf8');
+    const originalCustom = await readFile(customPath, 'utf8');
+    const expected = { code: 'FILE_GRAPH_DEFAULT_PROTECTED' };
+
+    for (const name of ['File Location', 'file location', 'FILE LOCATION', 'File location']) {
+        for (const operation of [
+            () => storage.saveGraph(name, empty),
+            () => storage.assertGraphNameAvailable(name),
+            () => storage.assertGraphNameAvailable(name, DEFAULT_GRAPH_NAME),
+            () => storage.deleteGraph(name),
+            () => storage.renameGraph(name, 'Renamed'),
+            () => storage.renameGraph('Custom', name),
+            () => storage.renameGraph(name, name),
+        ]) {
+            await assert.rejects(operation(), expected);
+            assert.equal(await readFile(defaultPath, 'utf8'), originalDefault);
+            assert.equal(await readFile(customPath, 'utf8'), originalCustom);
+            assert.deepEqual((await readdir(directory)).sort(), ['Custom.json', 'File Location.json']);
+        }
+    }
+});
+
+test('rejects invalid default snapshots without creating or overwriting a graph', async t => {
+    const { storage, root, directory } = await createFixture(t);
+    const invalid = { ...snapshot, relations: { 0: [99] } };
+    const expected = { code: 'FILE_GRAPH_SNAPSHOT_INVALID' };
+    await assert.rejects(storage.saveDefaultGraph(invalid), expected);
+    assert.deepEqual(await readdir(root), []);
+
+    await storage.saveDefaultGraph(snapshot);
+    const path = join(directory, 'File Location.json');
+    const original = await readFile(path, 'utf8');
+    await assert.rejects(storage.saveDefaultGraph(invalid), expected);
+    assert.equal(await readFile(path, 'utf8'), original);
+    assert.deepEqual(await readdir(directory), ['File Location.json']);
+});
+
+test('cleans up temporary files when replacing the default graph fails', async t => {
+    const { storage, directory } = await createFixture(t);
+    const destination = join(directory, 'File Location.json');
+    await mkdir(destination, { recursive: true });
+    const sentinel = join(destination, 'keep.txt');
+    await writeFile(sentinel, 'keep', 'utf8');
+    await assert.rejects(storage.saveDefaultGraph(snapshot));
+    assert.deepEqual(await readdir(directory), ['File Location.json']);
+    assert.deepEqual(await readdir(destination), ['keep.txt']);
+    assert.equal(await readFile(sentinel, 'utf8'), 'keep');
+});
+
+test('continues normal custom graph operations alongside the protected default graph', async t => {
+    const { storage, directory } = await createFixture(t);
+    const empty = { version: 1, nodes: [], relations: {} };
+    await storage.saveDefaultGraph(snapshot);
+    const name = 'File Location Backup';
+    await storage.assertGraphNameAvailable(name);
+    await storage.saveGraph(name, snapshot);
+    await storage.saveGraph(name, empty);
+    assert.deepEqual(await storage.loadGraph(name), empty);
+    await storage.renameGraph(name, 'Renamed');
+    assert.deepEqual(await storage.loadGraph('Renamed'), empty);
+    assert.equal(await storage.deleteGraph('Renamed'), true);
+    assert.deepEqual(await storage.listGraphs(), [DEFAULT_GRAPH_NAME]);
+    assert.deepEqual(await storage.loadGraph(DEFAULT_GRAPH_NAME), snapshot);
+    assert.deepEqual(await readdir(directory), ['File Location.json']);
 });

@@ -56,7 +56,7 @@ flowchart TD
     Bar -->|"List, save, rename and delete snapshots"| Storage
     Bar -->|"Read and update graph state under operation lock"| State["PluginStateService"]
     Graph -->|"Build snapshots"| GraphData["FileGraphData"]
-    Storage -->|"Validate snapshots"| GraphData
+    Storage -->|"Validate snapshots and identify reserved default graph name"| GraphData
 
     Modal -->|"Query and edit Vault note connections"| Graph
     Modal -->|"Read File Summary"| Shadow["ShadowNoteService"]
