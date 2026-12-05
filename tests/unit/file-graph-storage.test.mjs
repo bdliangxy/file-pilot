@@ -9,6 +9,7 @@ const jiti = createJiti(import.meta.url);
 const { FileGraphStorage } = await jiti.import('../../src/data/file-graph-storage.ts');
 const {
     DEFAULT_GRAPH_NAME,
+    areGraphRelationsEqual,
     getGraphScope,
     isDefaultGraphName,
     isGraphSnapshot,
@@ -324,5 +325,116 @@ test('derives the graph scope from the active name without persisting another fi
     }
     for (const name of ['Saved', 'File Location Backup', null]) {
         assert.equal(getGraphScope(name), 'all');
+    }
+});
+
+test('compares directed graph relations independently of indices and target order without mutation', () => {
+    const first = {
+        version: 1,
+        nodes: [{ path: 'A.md' }, { path: 'B.md' }, { path: 'C.md' }],
+        relations: { 0: [1, 2], 1: [0, 2] },
+    };
+    const second = {
+        version: 1,
+        nodes: [{ path: 'C.md' }, { path: 'B.md' }, { path: 'A.md' }],
+        relations: { 1: [0, 2], 2: [0, 1] },
+    };
+    const before = structuredClone([first, second]);
+    assert.equal(areGraphRelationsEqual(first, second), true);
+    assert.equal(areGraphRelationsEqual(second, first), true);
+    assert.deepEqual([first, second], before);
+});
+
+test('detects added, removed, replaced and reversed directed relations', () => {
+    const nodes = [{ path: 'A.md' }, { path: 'B.md' }, { path: 'C.md' }];
+    const first = { version: 1, nodes, relations: { 0: [1] } };
+    for (const relations of [{ 0: [1, 2] }, {}, { 0: [2] }, { 1: [0] }]) {
+        const second = { version: 1, nodes, relations };
+        assert.equal(areGraphRelationsEqual(first, second), false);
+        assert.equal(areGraphRelationsEqual(second, first), false);
+    }
+});
+
+test('ignores isolated nodes and empty adjacency lists in graph comparison', () => {
+    const empty = { version: 1, nodes: [], relations: {} };
+    const isolated = {
+        version: 1,
+        nodes: [{ path: 'A.md' }, { path: 'B.md', fileId: 'id' }],
+        relations: { 0: [], 1: [] },
+    };
+    assert.equal(areGraphRelationsEqual(empty, empty), true);
+    assert.equal(areGraphRelationsEqual(empty, isolated), true);
+    assert.equal(areGraphRelationsEqual(snapshot, empty), false);
+    const extended = {
+        ...snapshot,
+        nodes: [...snapshot.nodes, { path: 'Isolated.md' }],
+        relations: { ...snapshot.relations, 2: [] },
+    };
+    assert.equal(areGraphRelationsEqual(snapshot, extended), true);
+});
+
+test('compares managed identities by stable file ID and other identities by path', () => {
+    const renamed = {
+        ...snapshot,
+        nodes: [snapshot.nodes[0], { ...snapshot.nodes[1], path: 'ShadowNotes/Renamed.md' }],
+    };
+    assert.equal(areGraphRelationsEqual(snapshot, renamed), true);
+    assert.equal(areGraphRelationsEqual(snapshot, {
+        ...snapshot, nodes: [{ path: 'Renamed Project.md' }, snapshot.nodes[1]],
+    }), false);
+    assert.equal(areGraphRelationsEqual(snapshot, {
+        ...snapshot, nodes: [snapshot.nodes[0], { ...snapshot.nodes[1], fileId: 'another-id' }],
+    }), false);
+    assert.equal(areGraphRelationsEqual(snapshot, {
+        ...snapshot, nodes: [snapshot.nodes[0], { path: snapshot.nodes[1].path }],
+    }), false);
+});
+
+test('keeps file ID and path identity namespaces and structured edge keys distinct', () => {
+    const first = {
+        version: 1,
+        nodes: [{ path: 'Shadow.md', fileId: 'A.md' }, { path: 'A.md' }],
+        relations: { 0: [1] },
+    };
+    assert.equal(areGraphRelationsEqual(first, first), true);
+    assert.equal(areGraphRelationsEqual(first, { ...first, relations: { 1: [0] } }), false);
+    const graph = (source, target) => ({
+        version: 1, nodes: [{ path: source }, { path: target }], relations: { 0: [1] },
+    });
+    assert.equal(areGraphRelationsEqual(graph('a|b', 'c'), graph('a', 'b|c')), false);
+    assert.equal(areGraphRelationsEqual(graph('a"b', 'c\\d'), graph('a"b', 'c\\d')), true);
+});
+
+test('rejects ambiguous participating file IDs but ignores isolated duplicate IDs', () => {
+    const ambiguous = {
+        version: 1,
+        nodes: [{ path: 'A.md', fileId: 'id' }, { path: 'B.md', fileId: 'id' }, { path: 'C.md' }],
+        relations: { 0: [2], 1: [2] },
+    };
+    const expected = { code: 'FILE_GRAPH_SNAPSHOT_INVALID' };
+    assert.equal(isGraphSnapshot(ambiguous), true);
+    for (const relations of [{ 0: [2], 1: [2] }, { 2: [0, 1] }, { 0: [1] }]) {
+        const graph = { ...ambiguous, relations };
+        assert.throws(() => areGraphRelationsEqual(graph, snapshot), expected);
+        assert.throws(() => areGraphRelationsEqual(snapshot, graph), expected);
+    }
+    const oneParticipates = { ...ambiguous, relations: { 0: [2] } };
+    const withoutIsolated = {
+        version: 1, nodes: [ambiguous.nodes[0], ambiguous.nodes[2]], relations: { 0: [1] },
+    };
+    assert.equal(areGraphRelationsEqual(oneParticipates, withoutIsolated), true);
+});
+
+test('rejects invalid snapshots on either side of semantic comparison', () => {
+    for (const invalid of [
+        null,
+        { ...snapshot, version: 2 },
+        { ...snapshot, relations: { 0: [99] } },
+        { ...snapshot, relations: { 0: [0] } },
+        { ...snapshot, relations: { 0: [1, 1] } },
+        { ...snapshot, nodes: [{ path: 'A.md' }, { path: 'A.md' }] },
+    ]) {
+        assert.throws(() => areGraphRelationsEqual(invalid, snapshot), { code: 'FILE_GRAPH_SNAPSHOT_INVALID' });
+        assert.throws(() => areGraphRelationsEqual(snapshot, invalid), { code: 'FILE_GRAPH_SNAPSHOT_INVALID' });
     }
 });

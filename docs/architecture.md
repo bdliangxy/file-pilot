@@ -45,8 +45,10 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Main["FilePilotPlugin"] -->|"Initialize graph service; build and apply location graph"| Graph["FileGraphService"]
-    Main -->|"Initialize graph storage"| Storage["FileGraphStorage"]
+    Main["FilePilotPlugin"] -->|"Initialize graph service; build, apply and capture graph"| Graph["FileGraphService"]
+    Main -->|"Initialize graph storage and load saved snapshots"| Storage["FileGraphStorage"]
+    Main -->|"Read graph state"| State
+    Main -->|"Resolve graph scope and compare directed relationships"| GraphData
     Main -->|"Register relation editor"| GraphMenu["ObsidianUI"]
     GraphMenu -->|"Open relation editor"| Modal["FileGraphRelationModal"]
     Main -->|"Manage and refresh graph toolbars"| Bars["FileGraphStatusBars"]

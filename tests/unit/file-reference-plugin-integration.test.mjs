@@ -782,3 +782,125 @@ test('location graph build failure skips application and preserves completed syn
     assert.equal(plugin.stateService.getFileRecordCount(), 1);
     assert.equal(plugin.stateService.activeOperation, null);
 });
+
+test('dirty graph checks skip storage and capture even for unbound graphs', async t => {
+    const { plugin } = await setup(t);
+    plugin.fileGraphStorage.loadGraph = async () => assert.fail('Dirty check must not read storage');
+    plugin.fileGraphService.captureGraph = async () => assert.fail('Dirty check must not capture notes');
+    for (const name of ['File Location', 'Custom', null]) {
+        await plugin.stateService.setGraphState(name, true);
+        const before = structuredClone(plugin.testStoredData);
+        assert.deepEqual(await plugin.checkActiveGraphChanges(), { status: 'changed', name });
+        assert.deepEqual(plugin.testStoredData, before);
+        assert.deepEqual(plugin.stateService.getGraphState(), { activeGraphName: name, graphDirty: true });
+    }
+});
+
+test('clean unbound graph checks skip storage and capture', async t => {
+    const { plugin } = await setup(t);
+    await plugin.stateService.setGraphState(null, false);
+    plugin.fileGraphStorage.loadGraph = async () => assert.fail('Unbound check must not read storage');
+    plugin.fileGraphService.captureGraph = async () => assert.fail('Unbound check must not capture notes');
+    const before = structuredClone(plugin.testStoredData);
+    assert.deepEqual(await plugin.checkActiveGraphChanges(), { status: 'unbound' });
+    assert.deepEqual(plugin.testStoredData, before);
+});
+
+test('clean bound graph checks load the saved snapshot and capture the correct scope', async t => {
+    const { plugin, root, contents } = await setup(t);
+    const saved = {
+        version: 1,
+        nodes: [{ path: 'Project.md' }, { path: 'ShadowNotes/A.md', fileId: ID_A }],
+        relations: { 0: [1] },
+    };
+    await plugin.fileGraphStorage.saveDefaultGraph(saved);
+    await plugin.fileGraphStorage.saveGraph('Custom', saved);
+    const load = plugin.fileGraphStorage.loadGraph.bind(plugin.fileGraphStorage);
+    const calls = [];
+    plugin.fileGraphStorage.loadGraph = async name => {
+        calls.push(['load', name]);
+        assert.equal(plugin.stateService.activeOperation, 'sync');
+        return load(name);
+    };
+    let current = saved;
+    plugin.fileGraphService.captureGraph = async scope => {
+        calls.push(['capture', scope]);
+        assert.equal(plugin.stateService.activeOperation, 'sync');
+        return current;
+    };
+    for (const [name, storageName, scope] of [
+        ['File Location', 'File Location', 'location'],
+        ['FILE LOCATION', 'File Location', 'location'],
+        ['Custom', 'Custom', 'all'],
+    ]) {
+        await plugin.stateService.setGraphState(name, false);
+        const before = structuredClone(plugin.testStoredData);
+        const notesBefore = new Map(contents);
+        const graphPath = path.join(root, plugin.manifest.dir, 'graphs', storageName + '.json');
+        const bytes = await readFile(graphPath, 'utf8');
+        for (const [snapshot, status] of [
+            [saved, 'unchanged'],
+            [{ ...saved, relations: { 1: [0] } }, 'changed'],
+        ]) {
+            current = snapshot;
+            calls.length = 0;
+            assert.deepEqual(
+                await plugin.stateService.runExclusive('sync', () => plugin.checkActiveGraphChanges()),
+                { status, name },
+            );
+            assert.deepEqual(calls, [['load', storageName], ['capture', scope]]);
+            assert.equal(plugin.stateService.activeOperation, null);
+            assert.deepEqual(plugin.stateService.getGraphState(), { activeGraphName: name, graphDirty: false });
+            assert.deepEqual(plugin.testStoredData, before);
+            assert.deepEqual(contents, notesBefore);
+            assert.equal(await readFile(graphPath, 'utf8'), bytes);
+        }
+    }
+});
+
+test('clean graph check reports missing and corrupt snapshots without attempting capture', async t => {
+    const { plugin, root } = await setup(t);
+    const name = 'Custom';
+    await plugin.stateService.setGraphState(name, false);
+    const before = structuredClone(plugin.testStoredData);
+    plugin.fileGraphService.captureGraph = async () => assert.fail('Failed load must not capture notes');
+    const missing = await plugin.checkActiveGraphChanges();
+    assert.equal(missing.status, 'failure');
+    assert.equal(missing.name, name);
+    assert.equal(missing.error.code, 'ENOENT');
+    await plugin.fileGraphStorage.saveGraph(name, { version: 1, nodes: [], relations: {} });
+    const graphPath = path.join(root, plugin.manifest.dir, 'graphs', name + '.json');
+    for (const content of ['{bad json', '{"version":2,"nodes":[],"relations":{}}']) {
+        await writeFile(graphPath, content, 'utf8');
+        const result = await plugin.checkActiveGraphChanges();
+        assert.equal(result.status, 'failure');
+        assert.equal(result.name, name);
+        assert.equal(result.error.code, 'FILE_GRAPH_SNAPSHOT_INVALID');
+        assert.equal(await readFile(graphPath, 'utf8'), content);
+    }
+    assert.deepEqual(plugin.testStoredData, before);
+});
+
+test('graph check preserves capture and semantic comparison failures and leaves state unchanged', async t => {
+    const { plugin } = await setup(t);
+    const name = 'Custom';
+    const saved = { version: 1, nodes: [], relations: {} };
+    await plugin.fileGraphStorage.saveGraph(name, saved);
+    await plugin.stateService.setGraphState(name, false);
+    const before = structuredClone(plugin.testStoredData);
+    const failure = new Error('capture failed');
+    plugin.fileGraphService.captureGraph = async () => { throw failure; };
+    assert.deepEqual(await plugin.checkActiveGraphChanges(), { status: 'failure', name, error: failure });
+    plugin.fileGraphService.captureGraph = async () => ({
+        version: 1,
+        nodes: [{ path: 'A.md', fileId: ID_A }, { path: 'B.md', fileId: ID_A }],
+        relations: { 0: [1] },
+    });
+    const ambiguous = await plugin.checkActiveGraphChanges();
+    assert.equal(ambiguous.status, 'failure');
+    assert.equal(ambiguous.name, name);
+    assert.equal(ambiguous.error.code, 'FILE_GRAPH_SNAPSHOT_INVALID');
+    assert.deepEqual(plugin.testStoredData, before);
+    assert.deepEqual(plugin.stateService.getGraphState(), { activeGraphName: name, graphDirty: false });
+    assert.deepEqual(await plugin.fileGraphStorage.loadGraph(name), saved);
+});

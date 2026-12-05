@@ -1,3 +1,5 @@
+import { FilePilotError } from '../error';
+
 export const GRAPH_SNAPSHOT_VERSION = 1;
 export const DEFAULT_GRAPH_NAME = 'File Location';
 
@@ -128,6 +130,72 @@ export function isGraphSnapshot(
 			}
 
 			uniqueTargets.add(target);
+		}
+	}
+
+	return true;
+}
+
+function getGraphNodeKey(node: GraphNodeIdentity): string {
+	return node.fileId !== undefined
+		? JSON.stringify(['file', node.fileId])
+		: JSON.stringify(['path', node.path]);
+}
+
+function collectGraphRelationKeys(snapshot: GraphSnapshot): Set<string> {
+	if (!isGraphSnapshot(snapshot)) {
+		throw new FilePilotError(
+			'FILE_GRAPH_SNAPSHOT_INVALID',
+			'Invalid graph snapshot for comparison',
+		);
+	}
+
+	const nodeKeys = snapshot.nodes.map(getGraphNodeKey);
+	const participatingNodes = new Map<string, number>();
+	const relations = new Set<string>();
+
+	const getParticipatingNodeKey = (index: number): string => {
+		const key = nodeKeys[index]!;
+		const existing = participatingNodes.get(key);
+		if (existing !== undefined && existing !== index) {
+			throw new FilePilotError(
+				'FILE_GRAPH_SNAPSHOT_INVALID',
+				`Ambiguous graph node identity: ${key}`,
+			);
+		}
+		participatingNodes.set(key, index);
+		return key;
+	};
+
+	for (const [source, targets] of Object.entries(snapshot.relations)) {
+		for (const target of targets) {
+			const sourceKey = getParticipatingNodeKey(Number(source));
+			const targetKey = getParticipatingNodeKey(target);
+			relations.add(JSON.stringify([sourceKey, targetKey]));
+		}
+	}
+
+	return relations;
+}
+
+/**
+ * Compare directed relationships independently of node indices and link order.
+ * Isolated nodes do not affect equality.
+ */
+export function areGraphRelationsEqual(
+	first: GraphSnapshot,
+	second: GraphSnapshot,
+): boolean {
+	const firstRelations = collectGraphRelationKeys(first);
+	const secondRelations = collectGraphRelationKeys(second);
+
+	if (firstRelations.size !== secondRelations.size) {
+		return false;
+	}
+
+	for (const relation of firstRelations) {
+		if (!secondRelations.has(relation)) {
+			return false;
 		}
 	}
 

@@ -38,6 +38,7 @@ import { showPortalNoteFeedback, type PortalNoteFeedback } from './utils/portal-
 import type { FileGraphFeedback } from './utils/file-graph-utils';
 import { FileGraphService } from './core/file-graph-service';
 import { FileGraphStorage } from './data/file-graph-storage';
+import { DEFAULT_GRAPH_NAME, areGraphRelationsEqual, getGraphScope } from './data/file-graph-data';
 import { FileGraphStatusBars } from './ui/file-graph-status-bar';
 
 export interface FullSyncResult {
@@ -45,6 +46,12 @@ export interface FullSyncResult {
 	portal: PortalNoteFeedback | { status: 'created' };
 	graph: FileGraphFeedback | { status: 'skipped' };
 }
+
+export type GraphChangeCheckResult =
+	| { status: 'unchanged'; name: string }
+	| { status: 'changed'; name: string | null }
+	| { status: 'unbound' }
+	| { status: 'failure'; name: string; error: unknown };
 
 export default class FilePilotPlugin extends Plugin {
 	// The state service owns plugin settings and FileRecord data.
@@ -321,6 +328,40 @@ export default class FilePilotPlugin extends Plugin {
 				reveal: true,
 			},
 		);
+	}
+
+	/**
+	 * Check for unsaved graph changes, using the dirty flag before reading notes.
+	 * The calling operation owns the exclusive lock.
+	 */
+	async checkActiveGraphChanges(): Promise<GraphChangeCheckResult> {
+		const state = this.stateService.getGraphState();
+		const name = state.activeGraphName;
+
+		if (state.graphDirty) {
+			return { status: 'changed', name };
+		}
+
+		if (name === null) {
+			return { status: 'unbound' };
+		}
+
+		try {
+			const scope = getGraphScope(name);
+			const saved = await this.fileGraphStorage.loadGraph(
+				scope === 'location' ? DEFAULT_GRAPH_NAME : name,
+			);
+			const current = await this.fileGraphService.captureGraph(scope);
+
+			return {
+				status: areGraphRelationsEqual(saved, current)
+					? 'unchanged'
+					: 'changed',
+				name,
+			};
+		} catch (error) {
+			return { status: 'failure', name, error };
+		}
 	}
 
 	async syncFiles(): Promise<FullSyncResult> {
