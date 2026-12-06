@@ -200,6 +200,9 @@ export const en = {
 	graphDefaultApplied: 'File Location graph has been updated.',
 	graphDefaultUnchanged: 'File Location graph is already up to date.',
 	graphDefaultSyncFailed: 'Failed to update File Location graph',
+	graphDefaultPartial: 'File Location graph partially restored.',
+	graphRollbackIncomplete: 'Some note links could not be restored. The graph may be inconsistent.',
+	graphStateRecoveryFailed: 'The previous graph state could not be restored. Check the current graph before continuing.',
 	graphSnapshotInvalid: 'Invalid graph snapshot',
 	graphSyncStartFailed: 'Synchronization could not be completed',
 } as const;

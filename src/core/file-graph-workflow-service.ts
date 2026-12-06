@@ -56,7 +56,15 @@ export type LocationGraphSyncPreparation =
 export type LocationGraphSyncFeedback =
 	| { status: 'updated' }
 	| { status: 'unchanged' }
-	| { status: 'failure'; error: unknown };
+	| {
+		status: 'partial';
+		application: Extract<GraphApplyResult, { status: 'success' }>;
+	}
+	| {
+		status: 'failure';
+		error: unknown;
+		application?: Extract<GraphApplyResult, { status: 'failure' }>;
+	};
 
 /**
  * Coordinates graph persistence and working graph state.
@@ -259,12 +267,12 @@ export class FileGraphWorkflowService {
 		shouldApply: boolean,
 	): Promise<LocationGraphSyncFeedback> {
 		try {
-			const plan = this.graphService.buildLocationGraph(tree);
+			const snapshot = this.graphService.buildLocationGraph(tree);
 			let snapshotChanged = true;
 
 			try {
 				const saved = await this.storage.loadGraph(DEFAULT_GRAPH_NAME);
-				snapshotChanged = JSON.stringify(saved) !== JSON.stringify(plan.snapshot);
+				snapshotChanged = JSON.stringify(saved) !== JSON.stringify(snapshot);
 			} catch (error) {
 				// Regenerate missing or invalid system snapshots after successful preparation.
 				const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
@@ -279,14 +287,31 @@ export class FileGraphWorkflowService {
 					// Protect the working state before replacing its saved baseline.
 					await this.stateService.markGraphDirty();
 				}
-				await this.storage.saveDefaultGraph(plan.snapshot);
+				await this.storage.saveDefaultGraph(snapshot);
 			}
 
 			let relationsChanged = false;
 			if (shouldApply) {
-				const result = await this.graphService.applyLocationGraph(plan);
+				const result = await this.applyGraphSnapshot(
+					snapshot,
+					'location',
+					'location',
+					DEFAULT_GRAPH_NAME,
+				);
+				if (result.status === 'failure') {
+					return {
+						status: 'failure',
+						error: result.error,
+						application: result,
+					};
+				}
+
+				const { resolution } = result;
+				if (resolution.missingNodes.length > 0 || resolution.conflictingNodes.length > 0) {
+					return { status: 'partial', application: result };
+				}
+
 				relationsChanged = result.updatedNoteCount > 0;
-				await this.stateService.setGraphState(DEFAULT_GRAPH_NAME, false);
 			}
 
 			return {

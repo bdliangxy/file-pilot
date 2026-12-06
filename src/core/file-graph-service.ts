@@ -87,16 +87,6 @@ export type GraphUpdateExecutionResult =
 		rollbackFailures: GraphRollbackFailure[];
 	};
 
-export interface LocationGraphPlan {
-	snapshot: GraphSnapshot;
-	portalPath: string;
-}
-
-export interface LocationGraphSyncResult {
-	updatedNoteCount: number;
-	unchangedNoteCount: number;
-}
-
 /**
  * Represents a connection between the current node and another note.
  */
@@ -701,7 +691,7 @@ export class FileGraphService {
 	 * Build the location graph from the supplied tree without reading or writing notes.
 	 * The Portal Note represents the virtual root.
 	 */
-	buildLocationGraph(tree: PortalTreeNode): LocationGraphPlan {
+	buildLocationGraph(tree: PortalTreeNode): GraphSnapshot {
 		const relations = collectPortalTreeRelations(tree);
 		const portalPath = this.getPortalNotePath();
 		const nodes: GraphNodeIdentity[] = relations.length === 0
@@ -750,173 +740,7 @@ export class FileGraphService {
 			);
 		}
 
-		return { snapshot, portalPath };
-	}
-
-	/**
-	 * Apply a location graph plan to the notes used by its tree snapshot.
-	 * The calling operation owns the exclusive lock.
-	 */
-	async applyLocationGraph(plan: LocationGraphPlan): Promise<LocationGraphSyncResult> {
-		const { snapshot, portalPath } = plan;
-		if (
-			!isGraphSnapshot(snapshot) ||
-			portalPath.trim().length === 0 ||
-			(snapshot.nodes.length > 0 && (
-				snapshot.nodes[0]?.path !== portalPath ||
-				snapshot.nodes[0]?.fileId !== undefined ||
-				snapshot.nodes.slice(1).some(node => node.fileId === undefined)
-			))
-		) {
-			throw new FilePilotError(
-				'FILE_GRAPH_SNAPSHOT_INVALID',
-				'Invalid location graph plan',
-			);
-		}
-
-		const portalEntry = this.app.vault.getAbstractFileByPath(portalPath);
-		if (portalEntry === null) {
-			throw new FilePilotError(
-				'PORTAL_NOTE_NOT_FOUND',
-				`Portal Note not found: ${portalPath}`,
-			);
-		}
-		if (!(portalEntry instanceof TFile)) {
-			throw new FilePilotError(
-				'PORTAL_NOTE_PATH_OCCUPIED',
-				`Portal Note path is occupied: ${portalPath}`,
-			);
-		}
-
-		// Resolve every note before modifying any Properties.
-		// Include the Portal Note even when the snapshot is empty.
-		const notes: TFile[] = [portalEntry];
-		for (const identity of snapshot.nodes.slice(1)) {
-			const note = this.app.vault.getFileByPath(identity.path);
-			if (note === null) {
-				throw new FilePilotError(
-					'SHADOW_NOTE_NOT_FOUND',
-					`Shadow Note not found: ${identity.path}`,
-				);
-			}
-			notes.push(note);
-		}
-
-		// Derive the update scope from the same plan as the desired relationships.
-		const snapshotPaths = new Set(notes.map(note => note.path));
-		let updatedNoteCount = 0;
-		let unchangedNoteCount = 0;
-
-		for (const [index, note] of notes.entries()) {
-			// Visit leaf nodes as well to remove obsolete scoped links.
-			const links = (snapshot.relations[index] ?? []).map(targetIndex => {
-				const target = notes[targetIndex];
-				if (target === undefined) {
-					throw new FilePilotError(
-						'FILE_GRAPH_SNAPSHOT_INVALID',
-						`Invalid location graph target: ${targetIndex}`,
-					);
-				}
-				const linktext = this.app.metadataCache.fileToLinktext(
-					target,
-					note.path,
-					true,
-				);
-				return `[[${linktext}]]`;
-			});
-
-			const changed = await this.updateNoteLinks(
-				note,
-				links,
-				snapshotPaths,
-			);
-			if (changed) {
-				updatedNoteCount++;
-			} else {
-				unchangedNoteCount++;
-			}
-		}
-
-		return { updatedNoteCount, unchangedNoteCount };
-	}
-
-	/**
-	 * Replace only links within the snapshot scope, preserving all other links.
-	 * Skip writing when the scoped links are already identical.
-	 */
-	private async updateNoteLinks(
-		note: TFile,
-		links: readonly string[],
-		snapshotPaths: ReadonlySet<string>,
-	): Promise<boolean> {
-		const previousLinks = await this.readNoteLinks(note);
-
-		const getUpdatedLinks = (raw: unknown): string[] | null => {
-			if (raw === undefined) {
-				return [...links];
-			}
-
-			if (
-				!Array.isArray(raw) ||
-				!raw.every((value: unknown): value is string => typeof value === 'string')
-			) {
-				throw new FilePilotError(
-					'FILE_GRAPH_FRONTMATTER_INVALID',
-					`Invalid graph links: ${note.path}`,
-				);
-			}
-
-			const scoped: string[] = [];
-			const preserved: string[] = [];
-			for (const link of raw) {
-				const target = this.resolveManagedLink(note, link);
-				if (
-					target !== null &&
-					target.extension === 'md' &&
-					snapshotPaths.has(target.path)
-				) {
-					scoped.push(link);
-				} else {
-					preserved.push(link);
-				}
-			}
-
-			if (
-				scoped.length === links.length &&
-				scoped.every((value, index) => value === links[index])
-			) {
-				return null;
-			}
-
-			// Preserve unresolved links and links to notes outside the snapshot.
-			const preservedSet = new Set(preserved);
-			const nextLinks = [...links.filter(link => !preservedSet.has(link)), ...preserved];
-			return raw.length === nextLinks.length &&
-				raw.every((value, index) => value === nextLinks[index])
-				? null
-				: nextLinks;
-		};
-
-		if (getUpdatedLinks(previousLinks) === null) {
-			return false;
-		}
-
-		// Persist the dirty flag before changing the working graph.
-		await this.stateService.markGraphDirty();
-
-		let changed = false;
-		await this.app.fileManager.processFrontMatter(
-			note,
-			(frontmatter: Record<string, unknown>) => {
-				const nextLinks = getUpdatedLinks(frontmatter[GRAPH_LINKS_PROPERTY]);
-				if (nextLinks !== null) {
-					frontmatter[GRAPH_LINKS_PROPERTY] = nextLinks;
-					changed = true;
-				}
-			},
-		);
-
-		return changed;
+		return snapshot;
 	}
 
 	/**

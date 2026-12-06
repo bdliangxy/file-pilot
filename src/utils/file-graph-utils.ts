@@ -252,9 +252,23 @@ export function showLocationGraphSyncFeedback(
 		case 'unchanged':
 			new Notice(t('graphDefaultUnchanged'));
 			break;
-		case 'failure':
-			console.error('Default graph synchronization failed:', feedback.error);
-			new Notice(`${t('graphDefaultSyncFailed')}\n${getGraphOperationErrorMessage(feedback.error)}`);
+		case 'partial':
+			new Notice(t('graphDefaultPartial'));
 			break;
+		case 'failure': {
+			console.error('Default graph synchronization failed:', feedback.error, feedback.application);
+			const messages = [
+				t('graphDefaultSyncFailed'),
+				getGraphOperationErrorMessage(feedback.error),
+			];
+			if (feedback.application && feedback.application.rollbackFailures.length > 0) {
+				messages.push(t('graphRollbackIncomplete'));
+			}
+			if (feedback.application && 'stateRecoveryError' in feedback.application) {
+				messages.push(t('graphStateRecoveryFailed'));
+			}
+			new Notice(messages.join('\n'));
+			break;
+		}
 	}
 }

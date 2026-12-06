@@ -44,7 +44,7 @@ async function fixture(t, name = DEFAULT, dirty = false) {
     const state = new PluginStateService(adapter);
     await state.load();
     const tree = { children: [] };
-    const plan = { portalPath: 'Project.md', snapshot: next };
+    let snapshot = next;
     const graph = {
         captureGraph: async scope => {
             calls.push(['capture', scope]);
@@ -53,13 +53,9 @@ async function fixture(t, name = DEFAULT, dirty = false) {
         buildLocationGraph: value => {
             assert.strictEqual(value, tree);
             calls.push(['build']);
-            return plan;
+            return snapshot;
         },
-        applyLocationGraph: async value => {
-            assert.strictEqual(value, plan);
-            calls.push(['apply']);
-            return { updatedNoteCount: 1, unchangedNoteCount: 0 };
-        },
+
     };
     for (const key of ['loadGraph', 'saveGraph', 'saveDefaultGraph', 'assertGraphNameAvailable']) {
         const original = storage[key].bind(storage);
@@ -69,7 +65,7 @@ async function fixture(t, name = DEFAULT, dirty = false) {
         };
     }
     const service = new FileGraphWorkflowService(graph, storage, state);
-    return { directory, storage, calls, adapter, state, graph, tree, plan, service,
+    return { directory, storage, calls, adapter, state, graph, tree, service, setSnapshot: value => { snapshot = value; },
         persisted: () => structuredClone(persisted) };
 }
 
@@ -606,16 +602,21 @@ test('location synchronization saves only the default snapshot while preserving 
     }
 });
 
-test('location synchronization marks dirty before saving, applies the same plan and clears dirty last', async t => {
-    const f = await fixture(t, null);
+test('location synchronization marks dirty before saving, uses the unified location scopes and clears dirty last', async t => {
+    const f = await applicationFixture(t, null);
     assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'updated' });
     assert.deepEqual(f.calls, [
-        ['build'], ['loadGraph', DEFAULT], ['state', null, true], ['saveDefaultGraph', next], ['apply'], ['state', DEFAULT, false],
+        ['build'], ['loadGraph', DEFAULT], ['state', null, true], ['saveDefaultGraph', next],
+        ['resolve', next, 'location'], ['plan', 'location'], ['execute'], ['state', DEFAULT, false],
     ]);
     assertState(f, DEFAULT, false);
     assert.deepEqual(await f.storage.loadGraph(DEFAULT), next);
-    f.graph.applyLocationGraph = async () => ({ updatedNoteCount: 0, unchangedNoteCount: 2 });
+    f.updatePlan.updates = [];
+    f.calls.length = 0;
     assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'unchanged' });
+    assert.deepEqual(f.calls, [
+        ['build'], ['loadGraph', DEFAULT], ['resolve', next, 'location'], ['plan', 'location'], ['execute'],
+    ]);
     assertState(f, DEFAULT, false);
 });
 
@@ -645,24 +646,82 @@ test('default snapshot save failure leaves the active graph dirty and never appl
     assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
 });
 
-test('apply failure or final state persistence failure leaves the new baseline and conservative dirty state', async t => {
-    const f = await fixture(t, null);
-    const failure = new Error('apply failed');
-    const apply = f.graph.applyLocationGraph;
-    f.graph.applyLocationGraph = async () => { throw failure; };
-    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'failure', error: failure });
+test('application and final state failures preserve the new default baseline and conservative dirty state', async t => {
+    const f = await applicationFixture(t, null);
+    const error = new Error('apply failed');
+    const execute = f.graph.executeGraphUpdatePlan;
+    f.graph.executeGraphUpdatePlan = async () => ({
+        status: 'failure', failedNotePath: 'A.md', error, rollbackFailures: [],
+    });
+    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), {
+        status: 'failure', error, application: {
+            status: 'failure', stage: 'write', error, resolution: f.resolution,
+            failedNotePath: 'A.md', rollbackFailures: [],
+        },
+    });
     assertState(f, null, true);
     assert.deepEqual(await f.storage.loadGraph(DEFAULT), next);
-    f.graph.applyLocationGraph = apply;
+    f.graph.executeGraphUpdatePlan = execute;
     const saveData = f.adapter.saveData;
     f.adapter.saveData = async data => {
-        if (!data.graphData.graphDirty) throw failure;
+        if (!data.graphData.graphDirty) throw error;
         return saveData(data);
     };
     await f.state.setGraphState(DEFAULT, true);
     f.calls.length = 0;
-    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'failure', error: failure });
-    assert.deepEqual(f.calls, [['build'], ['loadGraph', DEFAULT], ['apply']]);
+    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), {
+        status: 'failure', error, application: {
+            status: 'failure', stage: 'state', error, resolution: f.resolution, rollbackFailures: [],
+        },
+    });
+    assert.deepEqual(f.calls, [
+        ['build'], ['loadGraph', DEFAULT], ['resolve', next, 'location'], ['plan', 'location'], ['execute'], ['rollback'],
+    ]);
+    assertState(f, DEFAULT, true);
+    assert.deepEqual(await f.storage.loadGraph(DEFAULT), next);
+});
+
+test('location synchronization returns partial application details even when the snapshot and writes are unchanged', async t => {
+    const f = await applicationFixture(t, DEFAULT, true);
+    await f.storage.saveDefaultGraph(next);
+    f.resolution.missingNodes = [1];
+    f.resolution.resolvedNodes.delete(1);
+    f.resolution.restorableRelations = [];
+    f.resolution.skippedRelations = [{ sourceIndex: 1, targetIndex: 0 }];
+    f.updatePlan.updates = [];
+    f.updatePlan.unchangedNoteCount = 2;
+    f.calls.length = 0;
+
+    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), {
+        status: 'partial', application: {
+            status: 'success', resolution: f.resolution, updatedNoteCount: 0, unchangedNoteCount: 2,
+        },
+    });
+    assert.deepEqual(f.calls, [
+        ['build'], ['loadGraph', DEFAULT], ['resolve', next, 'location'], ['plan', 'location'], ['execute'],
+    ]);
+    assertState(f, DEFAULT, true);
+});
+
+test('location synchronization forwards rollback and state recovery failures without losing the original error', async t => {
+    const f = await applicationFixture(t, DEFAULT);
+    const error = new Error('write failed');
+    const rollbackFailures = [{ path: 'A.md', error: new Error('rollback failed') }];
+    const stateRecoveryError = new Error('unbind failed');
+    const save = f.adapter.saveData;
+    f.adapter.saveData = async data => {
+        if (data.graphData.activeGraphName === null) throw stateRecoveryError;
+        return save(data);
+    };
+    f.graph.executeGraphUpdatePlan = async () => ({
+        status: 'failure', failedNotePath: 'A.md', error, rollbackFailures,
+    });
+    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), {
+        status: 'failure', error, application: {
+            status: 'failure', stage: 'write', error, resolution: f.resolution,
+            failedNotePath: 'A.md', rollbackFailures, stateRecoveryError,
+        },
+    });
     assertState(f, DEFAULT, true);
     assert.deepEqual(await f.storage.loadGraph(DEFAULT), next);
 });
@@ -678,11 +737,11 @@ test('save-only failure preserves the active custom state without dirty marking 
 });
 
 test('unchanged snapshot still applies approved working relations without rewriting JSON', async t => {
-    const f = await fixture(t, DEFAULT, true);
+    const f = await applicationFixture(t, DEFAULT, true);
     await f.storage.saveDefaultGraph(next);
     f.calls.length = 0;
     assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'updated' });
-    assert.deepEqual(f.calls, [['build'], ['loadGraph', DEFAULT], ['apply'], ['state', DEFAULT, false]]);
+    assert.deepEqual(f.calls, [['build'], ['loadGraph', DEFAULT], ['resolve', next, 'location'], ['plan', 'location'], ['execute'], ['state', DEFAULT, false]]);
     assertState(f, DEFAULT, false);
 });
 
@@ -712,8 +771,9 @@ test('unexpected snapshot read error prevents writing or applying the default gr
 
 test('snapshot path changes are persisted even when managed node relationships match', async t => {
     const f = await fixture(t, 'Custom');
-    f.plan.snapshot = { ...old, nodes: [old.nodes[0], { ...old.nodes[1], path: 'Moved.md' }] };
+    const snapshot = { ...old, nodes: [old.nodes[0], { ...old.nodes[1], path: 'Moved.md' }] };
+    f.setSnapshot(snapshot);
     assert.deepEqual(await f.service.syncLocationGraph(f.tree, false), { status: 'updated' });
-    assert.deepEqual(await f.storage.loadGraph(DEFAULT), f.plan.snapshot);
+    assert.deepEqual(await f.storage.loadGraph(DEFAULT), snapshot);
     assertState(f, 'Custom', false);
 });

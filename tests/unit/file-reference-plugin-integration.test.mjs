@@ -10,6 +10,7 @@ import { NodeType, Tree } from '@lezer/common';
 import { makeFileRecord } from '../factories/file-record.mjs';
 import { makePluginData } from '../factories/plugin-data.mjs';
 import { TFile } from '../fakes/obsidian-watcher.mjs';
+import { getFrontMatterInfo, parseYaml, stringifyYaml } from '../fakes/file-graph-obsidian.mjs';
 import { FileSystemAdapter } from '../fakes/obsidian-plugin.mjs';
 import { FakeElement, Notice } from '../fakes/obsidian-view.mjs';
 
@@ -78,13 +79,26 @@ function makeApp() {
 
     const app = {
         vault,
-        metadataCache: makeEmitter(),
+        metadataCache: Object.assign(makeEmitter(), {
+            getFirstLinkpathDest: link => notes.get(link) ?? notes.get(link + '.md') ?? null,
+            fileToLinktext: note => note.path.replace(/\.md$/, ''),
+        }),
         workspace: Object.assign(makeEmitter(), {
             getLeavesOfType: () => [],
             iterateAllLeaves() {},
             onLayoutReady(callback) { callback(); },
         }),
         fileManager: {
+            async processFrontMatter(note, callback) {
+                const previous = contents.get(note.path) ?? '';
+                const info = getFrontMatterInfo(previous);
+                const properties = info.exists ? parseYaml(info.frontmatter) ?? {} : {};
+                callback(properties);
+                const body = info.exists
+                    ? previous.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')
+                    : previous;
+                contents.set(note.path, '---\n' + stringifyYaml(properties) + '---\n' + body);
+            },
             async trashFile(file) {
                 if (file === folder) {
                     folder = null;
@@ -176,7 +190,6 @@ test('onload indexes persisted FileRecords before any scan', async (t) => {
 
 test('successful scan makes imported records searchable and no-op scans skip rebuilding', async (t) => {
     const { plugin } = await setup(t, { scannedFileNames: ['report.pdf'] });
-    plugin.fileGraphService.applyLocationGraph = async () => ({ updatedNoteCount: 0, unchangedNoteCount: 0 });
     const rebuildCalls = [];
     const referenceService = plugin.fileReferenceService;
     const originalRebuild = referenceService.rebuildReferenceIndex.bind(referenceService);
@@ -255,20 +268,22 @@ test('full sync holds the same lock and tree through Portal Note and graph updat
         await portalGate.pending;
         return true;
     };
-    const plan = { portalPath: 'Project.md', snapshot: { version: 1, nodes: [], relations: {} } };
+    const snapshot = { version: 1, nodes: [], relations: {} };
     plugin.fileGraphService.buildLocationGraph = value => {
         assert.strictEqual(value, tree);
         assert.equal(plugin.stateService.activeOperation, 'sync');
         calls.push('graph-build');
-        return plan;
+        return snapshot;
     };
-    plugin.fileGraphService.applyLocationGraph = async value => {
-        assert.strictEqual(value, plan);
+    const apply = plugin.fileGraphWorkflowService.applyGraphSnapshot.bind(plugin.fileGraphWorkflowService);
+    plugin.fileGraphWorkflowService.applyGraphSnapshot = async (value, resolutionScope, coverageScope, name) => {
+        assert.strictEqual(value, snapshot);
+        assert.deepEqual([resolutionScope, coverageScope, name], ['location', 'location', 'File Location']);
         assert.equal(plugin.stateService.activeOperation, 'sync');
         calls.push('graph-apply');
         graphGate.markStarted();
         await graphGate.pending;
-        return { updatedNoteCount: 1, unchangedNoteCount: 0 };
+        return apply(value, resolutionScope, coverageScope, name);
     };
     const running = plugin.syncFiles();
     try {
@@ -312,7 +327,7 @@ test('Portal Note failure skips graph updates while graph failure preserves comp
         buildCalls++;
         return build(tree);
     };
-    plugin.fileGraphService.applyLocationGraph = async () => {
+    plugin.fileGraphService.resolveGraphSnapshot = () => {
         graphCalls++;
         throw graphError;
     };
@@ -329,7 +344,10 @@ test('Portal Note failure skips graph updates while graph failure preserves comp
     const second = await plugin.syncFiles();
     assert.equal(second.scan.importedCount, 0);
     assert.deepEqual(second.portal, { status: 'created' });
-    assert.deepEqual(second.graph, { status: 'failure', error: graphError });
+    assert.deepEqual(second.graph, {
+        status: 'failure', error: graphError,
+        application: { status: 'failure', stage: 'prepare', error: graphError, rollbackFailures: [] },
+    });
     assert.equal(graphCalls, 1);
     assert.equal(buildCalls, 1);
     assert.equal(plugin.stateService.activeOperation, null);
@@ -780,7 +798,7 @@ test('location graph build failure skips application and preserves completed syn
         assert.equal(plugin.stateService.activeOperation, 'sync');
         throw failure;
     };
-    plugin.fileGraphService.applyLocationGraph = async () => assert.fail('Application must not run after build failure');
+    plugin.fileGraphWorkflowService.applyGraphSnapshot = async () => assert.fail('Application must not run after build failure');
     const result = await plugin.syncFiles();
     assert.equal(result.scan.importedCount, 1);
     assert.deepEqual(result.portal, { status: 'created' });
@@ -967,7 +985,7 @@ test('sync saves a dirty default working graph as custom before scanning and pre
         calls.push('portal');
         return create(tree);
     };
-    plugin.fileGraphService.applyLocationGraph = async () => assert.fail('Custom working graph must be preserved');
+    plugin.fileGraphWorkflowService.applyGraphSnapshot = async () => assert.fail('Custom working graph must be preserved');
     const result = await plugin.syncFiles(async () => ({ action: 'save-as', name: 'Backup' }));
     assert.equal(result.status, 'completed');
     assert.equal(result.scan.importedCount, 1);
@@ -982,11 +1000,13 @@ test('discard decision applies new default and clears dirty while preserving the
     const { plugin } = await setup(t, { scannedFileNames: ['report.pdf'] });
     await plugin.stateService.setGraphState('File Location', true);
     plugin.fileGraphService.captureGraph = async () => assert.fail('Dirty discard must not capture');
-    plugin.fileGraphService.applyLocationGraph = async plan => {
+    const apply = plugin.fileGraphWorkflowService.applyGraphSnapshot.bind(plugin.fileGraphWorkflowService);
+    plugin.fileGraphWorkflowService.applyGraphSnapshot = async (snapshot, resolutionScope, coverageScope, name) => {
         assert.equal(plugin.stateService.activeOperation, 'sync');
         assert.equal(plugin.stateService.getGraphState().graphDirty, true);
-        assert.deepEqual(await plugin.fileGraphStorage.loadGraph('File Location'), plan.snapshot);
-        return { updatedNoteCount: 1, unchangedNoteCount: 0 };
+        assert.deepEqual(await plugin.fileGraphStorage.loadGraph('File Location'), snapshot);
+        assert.deepEqual([resolutionScope, coverageScope, name], ['location', 'location', 'File Location']);
+        return apply(snapshot, resolutionScope, coverageScope, name);
     };
     const result = await plugin.syncFiles(async () => ({ action: 'discard' }));
     assert.equal(result.status, 'completed');

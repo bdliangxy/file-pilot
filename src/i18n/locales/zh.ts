@@ -198,6 +198,9 @@ export const zh = {
 	graphDefaultApplied: 'File Location图谱已更新',
 	graphDefaultUnchanged: 'File Location图谱已是最新',
 	graphDefaultSyncFailed: 'File Location图谱更新失败',
+	graphDefaultPartial: 'File Location图谱部分恢复',
+	graphRollbackIncomplete: '部分笔记链接未能恢复，图谱关系可能不一致。',
+	graphStateRecoveryFailed: '图谱状态恢复失败，请检查当前图谱后再继续操作。',
 	graphSnapshotInvalid: '图谱快照格式无效',
 	graphSyncStartFailed: '同步未能完成',
 } satisfies Record<keyof typeof en, string>;

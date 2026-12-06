@@ -83,3 +83,60 @@ test('location synchronization feedback reports localized snapshot updates, no c
         Notice.messages.length = 0;
     }
 });
+
+test('partial synchronization shows only a localized summary notice', () => {
+    const application = {
+        status: 'success',
+        resolution: {
+            missingNodes: [1, 2],
+            conflictingNodes: [{ path: 'A.md', nodeIndices: [3, 4] }],
+            skippedRelations: [{ sourceIndex: 1, targetIndex: 2 }],
+        },
+        updatedNoteCount: 1,
+        unchangedNoteCount: 2,
+    };
+    try {
+        for (const [language, expected] of [
+            ['en', 'File Location graph partially restored.'],
+            ['zh', 'File Location图谱部分恢复'],
+        ]) {
+            setLanguage(language);
+            Notice.messages.length = 0;
+            showLocationGraphSyncFeedback({ status: 'partial', application });
+            assert.deepEqual(Notice.messages, [expected]);
+        }
+    } finally {
+        setLanguage('en');
+        Notice.messages.length = 0;
+    }
+});
+
+test('synchronization failure warns about incomplete rollback and state recovery and logs full application details', t => {
+    const log = t.mock.method(console, 'error', () => {});
+    const error = new FilePilotError('FILE_GRAPH_SNAPSHOT_INVALID');
+    try {
+        for (const [language, locale] of [['en', en], ['zh', zh]]) {
+            setLanguage(language);
+            for (const [incomplete, recoveryFailed] of [[false, false], [true, false], [false, true], [true, true]]) {
+                Notice.messages.length = 0;
+                const application = {
+                    status: 'failure', stage: 'write', error, failedNotePath: 'A.md',
+                    rollbackFailures: incomplete ? [{ path: 'A.md', error: new Error('rollback failed') }] : [],
+                    ...(recoveryFailed ? { stateRecoveryError: new Error('state recovery failed') } : {}),
+                };
+                showLocationGraphSyncFeedback({ status: 'failure', error, application });
+                assert.deepEqual(Notice.messages, [[
+                    locale.graphDefaultSyncFailed,
+                    locale.graphSnapshotInvalid,
+                    ...(incomplete ? [locale.graphRollbackIncomplete] : []),
+                    ...(recoveryFailed ? [locale.graphStateRecoveryFailed] : []),
+                ].join('\n')]);
+                assert.strictEqual(log.mock.calls.at(-1).arguments[1], error);
+                assert.strictEqual(log.mock.calls.at(-1).arguments[2], application);
+            }
+        }
+    } finally {
+        setLanguage('en');
+        Notice.messages.length = 0;
+    }
+});

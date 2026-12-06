@@ -26,6 +26,7 @@ const jiti = createJiti(import.meta.url, {
 const { FileGraphService } = await jiti.import(
     '../../src/core/file-graph-service.ts',
 );
+const { FileGraphWorkflowService } = await jiti.import('../../src/core/file-graph-workflow-service.ts');
 const { buildPortalTree } = await jiti.import(
     '../../src/utils/portal-tree-utils.ts',
 );
@@ -130,6 +131,7 @@ async function createFixture({
     stateService.getProjectName = () => projectName;
     stateService.getFileRecords = () => structuredClone(records);
     const service = new FileGraphService(app, stateService);
+    const workflow = new FileGraphWorkflowService(service, {}, stateService);
     const tree = buildPortalTree(records, projectName);
 
     function properties(path) {
@@ -138,7 +140,20 @@ async function createFixture({
         return info.exists ? YAML.parse(info.frontmatter) : {};
     }
 
-    return { app, service, tree, contents, entries, writes, linkCalls, properties, stateService, adapter, dataWrites };
+    return { app, service, workflow, tree, contents, entries, writes, linkCalls, properties, stateService, adapter, dataWrites };
+}
+
+// Exercise the real application workflow without accessing snapshot storage.
+async function applyLocationSnapshot(f, snapshot = f.service.buildLocationGraph(f.tree)) {
+    return f.workflow.applyGraphSnapshot(snapshot, 'location', 'location', 'File Location');
+}
+
+async function applyLocationAndCount(f, snapshot) {
+    const result = await applyLocationSnapshot(f, snapshot);
+    assert.equal(result.status, 'success');
+    assert.deepEqual(result.resolution.missingNodes, []);
+    assert.deepEqual(result.resolution.conflictingNodes, []);
+    return { updatedNoteCount: result.updatedNoteCount, unchangedNoteCount: result.unchangedNoteCount };
 }
 
 // Test the shared node context and single-node resolver directly.
@@ -1122,12 +1137,11 @@ test('writes the portal root and direct child relationships, including empty fol
     ];
     const f = await createFixture({ records });
 
-    f.stateService.getFileRecords = () => assert.fail('Synchronization must use the supplied tree');
-    const result = await f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree));
+    const result = await applyLocationAndCount(f);
 
-    assert.deepEqual(result, { updatedNoteCount: 5, unchangedNoteCount: 0 });
-    assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'Saved', graphDirty: true });
-    assert.equal(f.dataWrites.length, 1);
+    assert.deepEqual(result, { updatedNoteCount: 2, unchangedNoteCount: 3 });
+    assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'File Location', graphDirty: false });
+    assert.equal(f.dataWrites.length, 2);
     assert.deepEqual(f.properties('Project.md')['file-pilot-links'], [
         '[[ShadowNotes/docs]]',
         '[[ShadowNotes/empty]]',
@@ -1136,9 +1150,9 @@ test('writes the portal root and direct child relationships, including empty fol
     assert.deepEqual(f.properties('ShadowNotes/docs.md')['file-pilot-links'], [
         '[[ShadowNotes/report]]',
     ]);
-    assert.deepEqual(f.properties('ShadowNotes/empty.md')['file-pilot-links'], []);
-    assert.deepEqual(f.properties('ShadowNotes/readme.md')['file-pilot-links'], []);
-    assert.deepEqual(f.properties('ShadowNotes/report.md')['file-pilot-links'], []);
+    assert.equal(Object.hasOwn(f.properties('ShadowNotes/empty.md'), 'file-pilot-links'), false);
+    assert.equal(Object.hasOwn(f.properties('ShadowNotes/readme.md'), 'file-pilot-links'), false);
+    assert.equal(Object.hasOwn(f.properties('ShadowNotes/report.md'), 'file-pilot-links'), false);
     assert.equal(f.properties('ShadowNotes/docs.md')['file-id'], 'docs');
     assert.deepEqual(f.properties('ShadowNotes/docs.md').tags, ['preserved']);
     assert.ok(f.contents.get('ShadowNotes/docs.md').includes('Keep summary.'));
@@ -1153,12 +1167,11 @@ test('does not rewrite unchanged notes on repeated graph synchronization', async
     });
     const f = await createFixture({ records: [record] });
 
-    await f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree));
+    await applyLocationAndCount(f);
     const firstWriteCount = f.writes.length;
-    await f.stateService.setGraphState('Saved', false);
     const dataWriteCount = f.dataWrites.length;
     const original = new Map(f.contents);
-    const second = await f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree));
+    const second = await applyLocationAndCount(f);
 
     assert.deepEqual(second, { updatedNoteCount: 0, unchangedNoteCount: 2 });
     assert.equal(f.writes.length, firstWriteCount);
@@ -1174,11 +1187,11 @@ test('replaces stale links after a physical folder relationship changes', async 
         shadowNotePath: 'ShadowNotes/report.md',
     });
     const f = await createFixture({ records: [folder, record] });
-    await f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree));
+    await applyLocationAndCount(f);
 
     const moved = { ...record, path: 'report.pdf' };
     const updatedTree = buildPortalTree([folder, moved], 'Project');
-    const changed = await f.service.applyLocationGraph(f.service.buildLocationGraph(updatedTree));
+    const changed = await applyLocationAndCount(f, f.service.buildLocationGraph(updatedTree));
 
     assert.deepEqual(changed, { updatedNoteCount: 2, unchangedNoteCount: 1 });
     assert.deepEqual(f.properties('Project.md')['file-pilot-links'], [
@@ -1188,62 +1201,62 @@ test('replaces stale links after a physical folder relationship changes', async 
     assert.deepEqual(f.properties('ShadowNotes/docs.md')['file-pilot-links'], []);
 });
 
-test('missing Shadow Note throws before any properties are changed', async () => {
-    const record = makeFileRecord('report', {
-        path: 'report.pdf',
-        shadowNotePath: 'ShadowNotes/report.md',
-    });
+test('applies valid location relationships while skipping a missing Shadow Note', async () => {
+    const missing = makeFileRecord('missing', { path: 'missing.pdf', shadowNotePath: 'ShadowNotes/missing.md' });
+    const present = makeFileRecord('present', { path: 'present.pdf', shadowNotePath: 'ShadowNotes/present.md' });
     const f = await createFixture({
-        records: [record],
-        missingPaths: ['ShadowNotes/report.md'],
+        records: [missing, present],
+        missingPaths: [missing.shadowNotePath],
     });
-    const previous = new Map(f.contents);
 
-    await assert.rejects(
-        f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree)),
-        error => error instanceof FilePilotError
-            && error.code === 'SHADOW_NOTE_NOT_FOUND',
-    );
+    const snapshot = f.service.buildLocationGraph(f.tree);
+    const result = await applyLocationSnapshot(f, snapshot);
+
+    assert.equal(result.status, 'success');
+    assert.deepEqual(result.resolution.missingNodes, [snapshot.nodes.findIndex(node => node.fileId === missing.id)]);
+    assert.equal(result.resolution.skippedRelations.length, 1);
+    assert.equal(result.resolution.restorableRelations.length, 1);
+    assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[ShadowNotes/present]]']);
+    assert.deepEqual(f.writes, ['Project.md']);
+    assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'File Location', graphDirty: true });
+});
+
+test('reports a missing Portal Note in a nonempty location snapshot without writing unresolved relationships', async () => {
+    const record = makeFileRecord('report', { path: 'report.pdf', shadowNotePath: 'ShadowNotes/report.md' });
+    const f = await createFixture({ records: [record], missingPaths: ['Project.md'] });
+    const result = await applyLocationSnapshot(f);
+
+    assert.equal(result.status, 'success');
+    assert.deepEqual(result.resolution.missingNodes, [0]);
+    assert.equal(result.resolution.skippedRelations.length, 1);
     assert.deepEqual(f.writes, []);
-    assert.deepEqual(f.contents, previous);
+    assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'File Location', graphDirty: true });
 });
 
-test('missing Portal Note throws a structured error', async () => {
-    const f = await createFixture({ missingPaths: ['Project.md'] });
-    await assert.rejects(
-        f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree)),
-        error => error instanceof FilePilotError
-            && error.code === 'PORTAL_NOTE_NOT_FOUND',
-    );
-    assert.deepEqual(f.writes, []);
+test('rejects invalid frontmatter during location application before writing any note', async () => {
+    const record = makeFileRecord('report', { path: 'report.pdf', shadowNotePath: 'ShadowNotes/report.md' });
+    for (const content of ['---\nvalue: [\n---\n', '---\nhello\n---\n', '---\nfile-pilot-links: invalid\n---\n', '---\nfile-pilot-links: [42]\n---\n']) {
+        const f = await createFixture({ records: [record], noteContents: { [record.shadowNotePath]: content } });
+        const before = new Map(f.contents);
+        const result = await applyLocationSnapshot(f);
+        assert.equal(result.status, 'failure');
+        assert.equal(result.stage, 'prepare');
+        assert.equal(result.error.code, 'FILE_GRAPH_FRONTMATTER_INVALID');
+        assert.deepEqual(f.contents, before);
+        assert.deepEqual(f.writes, []);
+        assert.deepEqual(f.dataWrites, []);
+        assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'Saved', graphDirty: false });
+    }
 });
 
-test('invalid Portal Note YAML rejects with FilePilotError', async () => {
-    const f = await createFixture({
-        portalContent: '---\nvalue: [\n---\n\n# Overview\n',
-    });
-    await assert.rejects(
-        f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree)),
-        error => error instanceof FilePilotError
-            && error.code === 'FILE_GRAPH_FRONTMATTER_INVALID',
-    );
-    assert.deepEqual(f.writes, []);
-});
-
-test('a scalar frontmatter value is rejected instead of replacing it', async () => {
-    const f = await createFixture({ portalContent: '---\nhello\n---\n' });
-    await assert.rejects(
-        f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree)),
-        error => error instanceof FilePilotError
-            && error.code === 'FILE_GRAPH_FRONTMATTER_INVALID',
-    );
-});
-
-test('graph synchronization of an empty tree writes an empty root links property', async () => {
+test('graph synchronization of an empty tree does not create an absent managed-link property', async () => {
     const f = await createFixture();
-    const result = await f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree));
-    assert.deepEqual(result, { updatedNoteCount: 1, unchangedNoteCount: 0 });
-    assert.deepEqual(f.properties('Project.md')['file-pilot-links'], []);
+    const before = new Map(f.contents);
+    assert.deepEqual(await applyLocationAndCount(f), { updatedNoteCount: 0, unchangedNoteCount: 1 });
+    assert.equal(Object.hasOwn(f.properties('Project.md'), 'file-pilot-links'), false);
+    assert.deepEqual(f.contents, before);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'File Location', graphDirty: false });
 });
 
 test('queries native incoming and outgoing connections with independent link sources', async () => {
@@ -1632,7 +1645,7 @@ test('captures the location graph including an empty folder', async () => {
     const f = await createFixture({
         records: [makeFolder('empty', 'Empty')],
     });
-    await f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree));
+    await applyLocationAndCount(f);
     assert.deepEqual(await f.service.captureGraph('location'), {
         version: 1,
         nodes: [
@@ -1718,37 +1731,45 @@ test('does not write graph relations if dirty flag persistence fails', async () 
     await assert.rejects(f.service.setNodeConnection(
         f.entries.get('A.md'), f.entries.get('Project.md'), true,
     ), error => error === failure);
-    await assert.rejects(
-        f.stateService.runExclusive('sync', () => f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree))),
-        error => error === failure,
-    );
+    const result = await f.stateService.runExclusive('sync', () => applyLocationSnapshot(f));
+    assert.equal(result.status, 'failure');
+    assert.equal(result.stage, 'prepare');
+    assert.strictEqual(result.error, failure);
     assert.equal(f.stateService.activeOperation, null);
     assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'Saved', graphDirty: false });
     assert.deepEqual(f.writes, []);
     assert.deepEqual(f.contents, original);
 });
 
-test('retains the persisted dirty flag when a later synchronization write fails', async () => {
-    const f = await createFixture({
-        records: [makeFileRecord('report', { path: 'report.pdf', shadowNotePath: 'ShadowNotes/report.md' })],
-    });
+test('rolls back a later synchronization write failure while retaining the sync lock until completion', async () => {
+    const folder = makeFolder('docs', 'Docs');
+    const record = makeFileRecord('report', { path: 'Docs/report.pdf', shadowNotePath: 'ShadowNotes/report.md' });
+    const f = await createFixture({ records: [folder, record] });
     const process = f.app.fileManager.processFrontMatter;
     const failure = new Error('second write failed');
+    const attempts = [];
     f.app.fileManager.processFrontMatter = async (file, callback) => {
         assert.equal(f.stateService.activeOperation, 'sync');
         assert.equal(f.stateService.getGraphState().graphDirty, true);
         assert.equal(f.dataWrites.length, 1);
-        if (f.writes.length === 1) throw failure;
-        return process(file, callback);
+        attempts.push(file.path);
+        await process(file, callback);
+        if (attempts.length === 2) throw failure;
     };
-    await assert.rejects(
-        f.stateService.runExclusive('sync', () => f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree))),
-        error => error === failure,
-    );
-    assert.deepEqual(f.writes, ['Project.md']);
+
+    const result = await f.stateService.runExclusive('sync', () => applyLocationSnapshot(f));
+
+    assert.equal(result.status, 'failure');
+    assert.equal(result.stage, 'write');
+    assert.strictEqual(result.error, failure);
+    assert.equal(result.failedNotePath, folder.shadowNotePath);
+    assert.deepEqual(result.rollbackFailures, []);
+    assert.deepEqual(attempts, ['Project.md', folder.shadowNotePath, folder.shadowNotePath, 'Project.md']);
+    assert.equal(Object.hasOwn(f.properties('Project.md'), 'file-pilot-links'), false);
+    assert.equal(Object.hasOwn(f.properties(folder.shadowNotePath), 'file-pilot-links'), false);
     assert.equal(f.stateService.activeOperation, null);
-    assert.equal(f.stateService.getGraphState().graphDirty, true);
-    assert.equal(f.dataWrites.length, 1);
+    assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'Saved', graphDirty: false });
+    assert.equal(f.dataWrites.length, 2);
 });
 
 test('ordinary-note edits remain allowed without changing either clean or dirty default graph state', async () => {
@@ -1820,7 +1841,7 @@ test('location synchronization replaces only scoped links and preserves external
     });
     const ordinary = f.contents.get('Ordinary.md');
     const copy = f.contents.get('ShadowNotes/Copy.md');
-    assert.deepEqual(await f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree)), { updatedNoteCount: 3, unchangedNoteCount: 0 });
+    assert.deepEqual(await applyLocationAndCount(f), { updatedNoteCount: 3, unchangedNoteCount: 0 });
     assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[ShadowNotes/folder]]', ...preserved]);
     assert.deepEqual(f.properties(folder.shadowNotePath)['file-pilot-links'], ['[[ShadowNotes/report]]', ...preserved]);
     assert.deepEqual(f.properties(record.shadowNotePath)['file-pilot-links'], preserved);
@@ -1830,56 +1851,14 @@ test('location synchronization replaces only scoped links and preserves external
     }
     assert.equal(f.contents.get('Ordinary.md'), ordinary);
     assert.equal(f.contents.get('ShadowNotes/Copy.md'), copy);
-    assert.equal(f.dataWrites.length, 1);
-    await f.stateService.setGraphState('Saved', false);
+    assert.equal(f.dataWrites.length, 2);
     const dataCount = f.dataWrites.length;
     const before = new Map(f.contents);
-    assert.deepEqual(await f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree)), { updatedNoteCount: 0, unchangedNoteCount: 3 });
+    assert.deepEqual(await applyLocationAndCount(f), { updatedNoteCount: 0, unchangedNoteCount: 3 });
     assert.deepEqual(f.contents, before);
     assert.equal(f.writes.length, 3);
     assert.equal(f.dataWrites.length, dataCount);
     assert.equal(f.stateService.getGraphState().graphDirty, false);
-});
-
-test('synchronization preserves external links added between reading and writing', async () => {
-    const record = makeFileRecord('report', { path: 'report.pdf', shadowNotePath: 'ShadowNotes/report.md' });
-    const f = await createFixture({
-        records: [record],
-        extraFiles: { 'Ordinary.md': '' },
-    });
-    const process = f.app.fileManager.processFrontMatter;
-    f.app.fileManager.processFrontMatter = async (file, callback) => {
-        if (file.path === 'Project.md') {
-            f.contents.set(file.path, '---\nfile-pilot-links: ["[[Ordinary]]"]\n---\n');
-        }
-        return process(file, callback);
-    };
-    await f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree));
-    assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[ShadowNotes/report]]', '[[Ordinary]]']);
-});
-
-test('synchronization rejects malformed link properties instead of discarding unknown values', async () => {
-    for (const value of ['invalid', '[42]']) {
-        const f = await createFixture({ portalContent: '---\nfile-pilot-links: ' + value + '\n---\n' });
-        const before = new Map(f.contents);
-        await assert.rejects(f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree)), { code: 'FILE_GRAPH_FRONTMATTER_INVALID' });
-        assert.deepEqual(f.contents, before);
-        assert.deepEqual(f.writes, []);
-        assert.equal(f.dataWrites.length, 0);
-    }
-});
-
-test('synchronization revalidates the latest link property before replacing scoped links', async () => {
-    const f = await createFixture();
-    const process = f.app.fileManager.processFrontMatter;
-    f.app.fileManager.processFrontMatter = async (file, callback) => {
-        f.contents.set(file.path, '---\nfile-pilot-links: invalid\n---\n');
-        return process(file, callback);
-    };
-    await assert.rejects(f.service.applyLocationGraph(f.service.buildLocationGraph(f.tree)), { code: 'FILE_GRAPH_FRONTMATTER_INVALID' });
-    assert.equal(f.properties('Project.md')['file-pilot-links'], 'invalid');
-    assert.deepEqual(f.writes, []);
-    assert.equal(f.stateService.getGraphState().graphDirty, true);
 });
 
 test('captures all valid File Pilot relationships without trusting ordinary note file IDs', async () => {
@@ -2041,17 +2020,14 @@ test('builds a location snapshot without accessing Vault or changing state', asy
     f.stateService.getFileRecords = forbidden;
     f.adapter.saveData = forbidden;
     assert.deepEqual(f.service.buildLocationGraph(f.tree), {
-        portalPath: 'Project.md',
-        snapshot: {
-            version: 1,
-            nodes: [
-                { path: 'Project.md' },
-                { path: 'ShadowNotes/docs.md', fileId: 'docs' },
-                { path: 'ShadowNotes/report.md', fileId: 'report' },
-                { path: 'ShadowNotes/empty.md', fileId: 'empty' },
-            ],
-            relations: { 0: [1, 3], 1: [2] },
-        },
+        version: 1,
+        nodes: [
+            { path: 'Project.md' },
+            { path: 'ShadowNotes/docs.md', fileId: 'docs' },
+            { path: 'ShadowNotes/report.md', fileId: 'report' },
+            { path: 'ShadowNotes/empty.md', fileId: 'empty' },
+        ],
+        relations: { 0: [1, 3], 1: [2] },
     });
     assert.deepEqual(f.contents, before);
     assert.deepEqual(f.writes, []);
@@ -2059,15 +2035,10 @@ test('builds a location snapshot without accessing Vault or changing state', asy
     assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'Saved', graphDirty: false });
 });
 
-test('builds an empty snapshot with a separate Portal Note path', async () => {
+test('builds an empty location snapshot without a separate Portal Note path', async () => {
     const f = await createFixture({ projectName: 'Empty project', missingPaths: ['Empty project.md'] });
-    const plan = f.service.buildLocationGraph(f.tree);
-    assert.deepEqual(plan, {
-        portalPath: 'Empty project.md',
-        snapshot: { version: 1, nodes: [], relations: {} },
-    });
+    assert.deepEqual(f.service.buildLocationGraph(f.tree), { version: 1, nodes: [], relations: {} });
     assert.deepEqual(f.dataWrites, []);
-    await assert.rejects(f.service.applyLocationGraph(plan), { code: 'PORTAL_NOTE_NOT_FOUND' });
     assert.deepEqual(f.writes, []);
 });
 
@@ -2086,28 +2057,6 @@ test('rejects duplicate record IDs and paths when building a location graph', as
     const tree = structuredClone(f.tree);
     tree.children[0].record.shadowNotePath = 'Project.md';
     assert.throws(() => f.service.buildLocationGraph(tree), { code: 'FILE_GRAPH_SNAPSHOT_INVALID' });
-    assert.deepEqual(f.writes, []);
-    assert.deepEqual(f.dataWrites, []);
-});
-
-test('validates location plans before resolving or writing notes', async () => {
-    const f = await createFixture({
-        records: [makeFileRecord('a', { path: 'a.pdf', shadowNotePath: 'ShadowNotes/a.md' })],
-    });
-    const plan = f.service.buildLocationGraph(f.tree);
-    const before = new Map(f.contents);
-    f.app.vault = new Proxy({}, { get: () => assert.fail('Invalid plan must not access Vault') });
-    for (const invalid of [
-        { ...plan, portalPath: '' },
-        { ...plan, portalPath: 'Other.md' },
-        { ...plan, snapshot: { ...plan.snapshot, version: 2 } },
-        { ...plan, snapshot: { ...plan.snapshot, relations: { 0: [99] } } },
-        { ...plan, snapshot: { ...plan.snapshot, nodes: [{ path: 'Project.md', fileId: 'root' }, plan.snapshot.nodes[1]] } },
-        { ...plan, snapshot: { ...plan.snapshot, nodes: [plan.snapshot.nodes[0], { path: 'Ordinary.md' }] } },
-    ]) {
-        await assert.rejects(f.service.applyLocationGraph(invalid), { code: 'FILE_GRAPH_SNAPSHOT_INVALID' });
-    }
-    assert.deepEqual(f.contents, before);
     assert.deepEqual(f.writes, []);
     assert.deepEqual(f.dataWrites, []);
 });
@@ -2131,19 +2080,19 @@ test('applies the built snapshot and captures the same directed relationships in
     const plan = f.service.buildLocationGraph(f.tree);
     const originalPlan = structuredClone(plan);
     assert.deepEqual(f.contents, before);
-    const result = await f.stateService.runExclusive('sync', () => f.service.applyLocationGraph(plan));
-    assert.deepEqual(result, { updatedNoteCount: 4, unchangedNoteCount: 0 });
+    const result = await f.stateService.runExclusive('sync', () => applyLocationAndCount(f, plan));
+    assert.deepEqual(result, { updatedNoteCount: 3, unchangedNoteCount: 1 });
     assert.deepEqual(plan, originalPlan);
     const actual = await f.service.captureGraph('location');
     const edges = snapshot => Object.entries(snapshot.relations).flatMap(([source, targets]) =>
         targets.map(target => JSON.stringify([snapshot.nodes[Number(source)], snapshot.nodes[target]])),
     ).sort();
-    assert.deepEqual(edges(actual), edges(plan.snapshot));
+    assert.deepEqual(edges(actual), edges(plan));
     assert.deepEqual(f.properties('ShadowNotes/report.md')['file-pilot-links'], []);
     assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[ShadowNotes/docs]]', '[[ShadowNotes/empty]]', '[[Ordinary]]']);
     assert.equal(f.contents.get('Ordinary.md'), before.get('Ordinary.md'));
     assert.equal(f.stateService.activeOperation, null);
-    assert.deepEqual(await f.service.applyLocationGraph(plan), { updatedNoteCount: 0, unchangedNoteCount: 4 });
+    assert.deepEqual(await applyLocationAndCount(f, plan), { updatedNoteCount: 0, unchangedNoteCount: 4 });
 });
 
 test('applies an empty plan to the Portal Note while preserving out-of-scope links', async () => {
@@ -2152,8 +2101,8 @@ test('applies an empty plan to the Portal Note while preserving out-of-scope lin
         extraFiles: { 'Ordinary.md': '' },
     });
     const plan = f.service.buildLocationGraph(f.tree);
-    assert.deepEqual(await f.service.applyLocationGraph(plan), { updatedNoteCount: 1, unchangedNoteCount: 0 });
+    assert.deepEqual(await applyLocationAndCount(f, plan), { updatedNoteCount: 1, unchangedNoteCount: 0 });
     assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[Ordinary]]', '[[Missing]]']);
-    assert.deepEqual(await f.service.captureGraph('location'), plan.snapshot);
-    assert.deepEqual(await f.service.applyLocationGraph(plan), { updatedNoteCount: 0, unchangedNoteCount: 1 });
+    assert.deepEqual(await f.service.captureGraph('location'), plan);
+    assert.deepEqual(await applyLocationAndCount(f, plan), { updatedNoteCount: 0, unchangedNoteCount: 1 });
 });
