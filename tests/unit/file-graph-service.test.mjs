@@ -141,7 +141,7 @@ async function createFixture({
     return { app, service, tree, contents, entries, writes, linkCalls, properties, stateService, adapter, dataWrites };
 }
 
-// The single-node resolver is private until full snapshot resolution is implemented.
+// Test the shared node context and single-node resolver directly.
 test('graph node context includes only existing Markdown notes within its scope', async () => {
     const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/report.md' });
     const missing = makeFileRecord('File00000002', { path: 'missing.pdf', shadowNotePath: 'ShadowNotes/missing.md' });
@@ -244,6 +244,322 @@ test('resolves path-only nodes within scope without reading or changing note con
     assert.deepEqual(f.contents, originalContents);
     assert.deepEqual(f.stateService.getGraphState(), originalState);
     assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('resolves a complete snapshot using current Shadow Note paths and directed relations', async () => {
+    const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/renamed.md' });
+    const f = await createFixture({
+        records: [record],
+        extraFiles: { 'Plan.md': '# Plan', 'Isolated.md': '# Isolated' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [
+            { path: 'Project.md' },
+            { path: 'ShadowNotes/old.md', fileId: record.id },
+            { path: 'Plan.md' },
+        ],
+        relations: { 0: [1, 2], 1: [2], 2: [0] },
+    };
+
+    const result = f.service.resolveGraphSnapshot(snapshot, 'all');
+    assert.deepEqual(result, {
+        resolvedNodes: new Map([
+            [0, f.entries.get('Project.md')],
+            [1, f.entries.get(record.shadowNotePath)],
+            [2, f.entries.get('Plan.md')],
+        ]),
+        missingNodes: [],
+        conflictingNodes: [],
+        extraNotePaths: ['Isolated.md'],
+        restorableRelations: [
+            { sourceIndex: 0, targetIndex: 1 },
+            { sourceIndex: 0, targetIndex: 2 },
+            { sourceIndex: 1, targetIndex: 2 },
+            { sourceIndex: 2, targetIndex: 0 },
+        ],
+        skippedRelations: [],
+        snapshotNodeCount: 3,
+        vaultNoteCount: 4,
+        scopeNoteCount: 4,
+        totalRelationCount: 4,
+    });
+});
+
+test('classifies missing nodes and every affected directed relation exactly once', async () => {
+    const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/missing.md' });
+    const f = await createFixture({
+        records: [record],
+        missingPaths: [record.shadowNotePath],
+        extraFiles: { 'Plan.md': '# Plan', 'Old.md': '# Reused path' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [
+            { path: 'Project.md' },
+            { path: record.shadowNotePath, fileId: record.id },
+            { path: 'Old.md', fileId: 'File00000002' },
+            { path: 'Plan.md' },
+            { path: 'Deleted.md' },
+        ],
+        relations: { 0: [1, 3], 1: [2], 2: [3], 3: [4], 4: [0] },
+    };
+
+    const result = f.service.resolveGraphSnapshot(snapshot, 'all');
+    assert.deepEqual(result.resolvedNodes, new Map([
+        [0, f.entries.get('Project.md')],
+        [3, f.entries.get('Plan.md')],
+    ]));
+    assert.deepEqual(result.missingNodes, [1, 2, 4]);
+    assert.deepEqual(result.conflictingNodes, []);
+    assert.deepEqual(result.extraNotePaths, ['Old.md']);
+    assert.deepEqual(result.restorableRelations, [{ sourceIndex: 0, targetIndex: 3 }]);
+    assert.deepEqual(result.skippedRelations, [
+        { sourceIndex: 0, targetIndex: 1 },
+        { sourceIndex: 1, targetIndex: 2 },
+        { sourceIndex: 2, targetIndex: 3 },
+        { sourceIndex: 3, targetIndex: 4 },
+        { sourceIndex: 4, targetIndex: 0 },
+    ]);
+    assert.equal(result.totalRelationCount, 6);
+    assert.equal(result.snapshotNodeCount, 5);
+    assert.equal(result.scopeNoteCount, 3);
+});
+
+test('excludes all duplicate-ID matches from restoration without classifying them as extra notes', async () => {
+    const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/current.md' });
+    const f = await createFixture({
+        records: [record],
+        extraFiles: { 'Plan.md': '# Plan', 'Isolated.md': '# Isolated' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [
+            { path: 'ShadowNotes/old.md', fileId: record.id },
+            { path: 'Project.md' },
+            { path: record.shadowNotePath, fileId: record.id },
+            { path: 'ShadowNotes/older.md', fileId: record.id },
+            { path: 'Plan.md' },
+        ],
+        relations: { 0: [2, 4], 1: [0, 4], 2: [3], 3: [1] },
+    };
+
+    const result = f.service.resolveGraphSnapshot(snapshot, 'all');
+    assert.deepEqual(result.resolvedNodes, new Map([
+        [1, f.entries.get('Project.md')],
+        [4, f.entries.get('Plan.md')],
+    ]));
+    assert.deepEqual(result.missingNodes, []);
+    assert.deepEqual(result.conflictingNodes, [{ path: record.shadowNotePath, nodeIndices: [0, 2, 3] }]);
+    assert.deepEqual(result.extraNotePaths, ['Isolated.md']);
+    assert.deepEqual(result.restorableRelations, [{ sourceIndex: 1, targetIndex: 4 }]);
+    assert.deepEqual(result.skippedRelations, [
+        { sourceIndex: 0, targetIndex: 2 },
+        { sourceIndex: 0, targetIndex: 4 },
+        { sourceIndex: 1, targetIndex: 0 },
+        { sourceIndex: 2, targetIndex: 3 },
+        { sourceIndex: 3, targetIndex: 1 },
+    ]);
+    assert.equal(result.totalRelationCount, 6);
+});
+
+test('reports separate ID and path collision groups together with missing nodes', async () => {
+    const first = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/a.md' });
+    const second = makeFileRecord('File00000002', { path: 'b.pdf', shadowNotePath: 'ShadowNotes/b.md' });
+    const f = await createFixture({ records: [first, second] });
+    const snapshot = {
+        version: 1,
+        nodes: [
+            { path: first.shadowNotePath },
+            { path: 'ShadowNotes/old-b.md', fileId: second.id },
+            { path: 'ShadowNotes/old-a.md', fileId: first.id },
+            { path: second.shadowNotePath },
+            { path: 'Deleted.md' },
+            { path: 'Project.md' },
+        ],
+        relations: { 0: [1], 1: [3], 2: [4], 4: [5], 5: [0] },
+    };
+
+    const result = f.service.resolveGraphSnapshot(snapshot, 'location');
+    assert.deepEqual(result.resolvedNodes, new Map([[5, f.entries.get('Project.md')]]));
+    assert.deepEqual(result.missingNodes, [4]);
+    assert.deepEqual(result.conflictingNodes, [
+        { path: first.shadowNotePath, nodeIndices: [0, 2] },
+        { path: second.shadowNotePath, nodeIndices: [1, 3] },
+    ]);
+    assert.deepEqual(result.extraNotePaths, []);
+    assert.deepEqual(result.restorableRelations, []);
+    assert.deepEqual(result.skippedRelations, [
+        { sourceIndex: 0, targetIndex: 1 },
+        { sourceIndex: 1, targetIndex: 3 },
+        { sourceIndex: 2, targetIndex: 4 },
+        { sourceIndex: 4, targetIndex: 5 },
+        { sourceIndex: 5, targetIndex: 0 },
+    ]);
+    assert.equal(result.totalRelationCount, 5);
+});
+
+test('uses the selected graph scope for node resolution and extra notes while counting all Vault Markdown notes', async () => {
+    const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/report.md' });
+    const folder = makeFolder('File00000002', 'Empty');
+    const f = await createFixture({
+        records: [record, folder],
+        extraFiles: { 'Plan.md': '# Plan', 'Extra.md': '# Extra', 'Image.png': '' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [
+            { path: 'Project.md' },
+            { path: record.shadowNotePath, fileId: record.id },
+            { path: 'Plan.md' },
+        ],
+        relations: { 0: [1, 2] },
+    };
+
+    const location = f.service.resolveGraphSnapshot(snapshot, 'location');
+    assert.deepEqual([...location.resolvedNodes.keys()], [0, 1]);
+    assert.deepEqual(location.missingNodes, [2]);
+    assert.deepEqual(location.conflictingNodes, []);
+    assert.deepEqual(location.extraNotePaths, [folder.shadowNotePath]);
+    assert.deepEqual(location.restorableRelations, [{ sourceIndex: 0, targetIndex: 1 }]);
+    assert.deepEqual(location.skippedRelations, [{ sourceIndex: 0, targetIndex: 2 }]);
+    assert.equal(location.vaultNoteCount, 5);
+    assert.equal(location.scopeNoteCount, 3);
+    assert.equal(location.totalRelationCount, 2);
+
+    const all = f.service.resolveGraphSnapshot(snapshot, 'all');
+    assert.deepEqual([...all.resolvedNodes.keys()], [0, 1, 2]);
+    assert.deepEqual(all.missingNodes, []);
+    assert.deepEqual(all.conflictingNodes, []);
+    assert.deepEqual(all.extraNotePaths, [folder.shadowNotePath, 'Extra.md']);
+    assert.deepEqual(all.restorableRelations, [
+        { sourceIndex: 0, targetIndex: 1 },
+        { sourceIndex: 0, targetIndex: 2 },
+    ]);
+    assert.deepEqual(all.skippedRelations, []);
+    assert.equal(all.vaultNoteCount, 5);
+    assert.equal(all.scopeNoteCount, 5);
+    assert.equal(all.totalRelationCount, 2);
+});
+
+test('distinguishes an empty snapshot from one whose relations are entirely unresolvable', async () => {
+    const f = await createFixture({ extraFiles: { 'Plan.md': '# Plan' } });
+    const empty = f.service.resolveGraphSnapshot({ version: 1, nodes: [], relations: {} }, 'all');
+    assert.deepEqual(empty, {
+        resolvedNodes: new Map(),
+        missingNodes: [],
+        conflictingNodes: [],
+        extraNotePaths: ['Project.md', 'Plan.md'],
+        restorableRelations: [],
+        skippedRelations: [],
+        snapshotNodeCount: 0,
+        vaultNoteCount: 2,
+        scopeNoteCount: 2,
+        totalRelationCount: 0,
+    });
+
+    const unavailable = f.service.resolveGraphSnapshot({
+        version: 1,
+        nodes: [{ path: 'Deleted-A.md' }, { path: 'Deleted-B.md' }],
+        relations: { 0: [1] },
+    }, 'all');
+    assert.deepEqual(unavailable, {
+        ...empty,
+        missingNodes: [0, 1],
+        skippedRelations: [{ sourceIndex: 0, targetIndex: 1 }],
+        snapshotNodeCount: 2,
+        totalRelationCount: 1,
+    });
+});
+
+test('resolves isolated snapshot nodes and handles a Vault with no Markdown notes', async () => {
+    const f = await createFixture({ missingPaths: ['Project.md'] });
+    const snapshot = {
+        version: 1,
+        nodes: [{ path: 'Project.md' }],
+        relations: { 0: [] },
+    };
+
+    const absent = f.service.resolveGraphSnapshot(snapshot, 'location');
+    assert.deepEqual(absent, {
+        resolvedNodes: new Map(),
+        missingNodes: [0],
+        conflictingNodes: [],
+        extraNotePaths: [],
+        restorableRelations: [],
+        skippedRelations: [],
+        snapshotNodeCount: 1,
+        vaultNoteCount: 0,
+        scopeNoteCount: 0,
+        totalRelationCount: 0,
+    });
+
+    const note = new TFile('Project.md');
+    f.entries.set(note.path, note);
+    const present = f.service.resolveGraphSnapshot(snapshot, 'location');
+    assert.deepEqual(present, {
+        ...absent,
+        resolvedNodes: new Map([[0, note]]),
+        missingNodes: [],
+        vaultNoteCount: 1,
+        scopeNoteCount: 1,
+    });
+});
+
+test('rejects structurally invalid snapshots before consulting Vault or FileRecord state', async () => {
+    const f = await createFixture();
+    f.app.vault.getMarkdownFiles = () => assert.fail('Invalid snapshots must not query the Vault');
+    f.app.vault.getFileByPath = () => assert.fail('Invalid snapshots must not query the Vault');
+    f.stateService.getFileRecords = () => assert.fail('Invalid snapshots must not query records');
+
+    const validNodes = [{ path: 'Project.md' }, { path: 'Plan.md' }];
+    for (const snapshot of [
+        { version: 2, nodes: validNodes, relations: {} },
+        { version: 1, nodes: [validNodes[0], validNodes[0]], relations: {} },
+        { version: 1, nodes: validNodes, relations: { 0: [2] } },
+        { version: 1, nodes: validNodes, relations: { 0: [0] } },
+        { version: 1, nodes: validNodes, relations: { 0: [1, 1] } },
+    ]) {
+        assert.throws(() => f.service.resolveGraphSnapshot(snapshot, 'all'), {
+            code: 'FILE_GRAPH_SNAPSHOT_INVALID',
+        });
+    }
+});
+
+test('snapshot resolution does not mutate the snapshot, read note bodies, write links, or change graph state', async () => {
+    const record = makeFileRecord('File00000001');
+    const f = await createFixture({
+        records: [record],
+        portalContent: '---\nfile-pilot-links:\n  - "[[Old]]"\n---\n',
+        extraFiles: { 'Plan.md': '# Plan' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [
+            { path: 'Project.md' },
+            { path: record.shadowNotePath, fileId: record.id },
+            { path: 'Old.md', fileId: record.id },
+            { path: 'Deleted.md' },
+            { path: 'Plan.md' },
+        ],
+        relations: { 0: [1, 4], 2: [3] },
+    };
+    const original = structuredClone(snapshot);
+    const contents = new Map(f.contents);
+    const state = f.stateService.getGraphState();
+    f.app.vault.read = () => assert.fail('Resolution must not read note bodies');
+    f.app.fileManager.processFrontMatter = () => assert.fail('Resolution must not write links');
+    f.stateService.setGraphState = () => assert.fail('Resolution must not change graph state');
+
+    const result = f.service.resolveGraphSnapshot(snapshot, 'all');
+    assert.equal(result.restorableRelations.length, 1);
+    assert.equal(result.skippedRelations.length, 2);
+    assert.deepEqual(snapshot, original);
+    assert.deepEqual(f.contents, contents);
+    assert.deepEqual(f.stateService.getGraphState(), state);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.linkCalls, []);
     assert.deepEqual(f.dataWrites, []);
 });
 

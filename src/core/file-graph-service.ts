@@ -37,6 +37,27 @@ type GraphNodeResolution =
 		status: 'missing';
 	};
 
+export interface GraphRelation {
+	sourceIndex: number;
+	targetIndex: number;
+}
+
+export interface GraphResolutionResult {
+	resolvedNodes: Map<number, TFile>;
+	missingNodes: number[];
+	conflictingNodes: {
+		path: string;
+		nodeIndices: number[];
+	}[];
+	extraNotePaths: string[];
+	restorableRelations: GraphRelation[];
+	skippedRelations: GraphRelation[];
+	snapshotNodeCount: number;
+	vaultNoteCount: number;
+	scopeNoteCount: number;
+	totalRelationCount: number;
+}
+
 export interface LocationGraphPlan {
 	snapshot: GraphSnapshot;
 	portalPath: string;
@@ -154,6 +175,98 @@ export class FileGraphService {
 		return note !== null && note.extension === 'md'
 			? { status: 'resolved', note }
 			: { status: 'missing' };
+	}
+
+	/**
+	 * Resolve snapshot nodes and classify relationships without modifying the Vault.
+	 * The calling operation owns the exclusive lock.
+	 */
+	resolveGraphSnapshot(
+		snapshot: GraphSnapshot,
+		scope: GraphScope,
+	): GraphResolutionResult {
+		if (!isGraphSnapshot(snapshot)) {
+			throw new FilePilotError(
+				'FILE_GRAPH_SNAPSHOT_INVALID',
+				'Invalid graph snapshot for resolution',
+			);
+		}
+
+		const context = this.getGraphNodeContext(scope);
+		const fileRecordIndex = this.stateService.getFileRecordIndex();
+		const resolvedNodes = new Map<number, TFile>();
+		const missingNodes: number[] = [];
+		const matchedNoteOwners = new Map<string, number[]>();
+
+		for (const [index, identity] of snapshot.nodes.entries()) {
+			const resolution = this.resolveGraphNode(
+				identity,
+				context,
+				fileRecordIndex,
+			);
+			if (resolution.status === 'missing') {
+				missingNodes.push(index);
+				continue;
+			}
+
+			const note = resolution.note;
+			resolvedNodes.set(index, note);
+
+			const owners = matchedNoteOwners.get(note.path);
+			if (owners === undefined) {
+				matchedNoteOwners.set(note.path, [index]);
+			} else {
+				owners.push(index);
+			}
+		}
+
+		// Exclude every node involved in a collision, including the first match.
+		const conflictingNodes: GraphResolutionResult['conflictingNodes'] = [];
+		for (const [path, nodeIndices] of matchedNoteOwners) {
+			if (nodeIndices.length > 1) {
+				conflictingNodes.push({ path, nodeIndices });
+				for (const index of nodeIndices) {
+					resolvedNodes.delete(index);
+				}
+			}
+		}
+
+		// Conflicting notes are matched notes, not extra notes.
+		const extraNotePaths = context.notes
+			.filter(note => !matchedNoteOwners.has(note.path))
+			.map(note => note.path);
+
+		const restorableRelations: GraphRelation[] = [];
+		const skippedRelations: GraphRelation[] = [];
+		for (const [source, targets] of Object.entries(snapshot.relations)) {
+			const sourceIndex = Number(source);
+			for (const targetIndex of targets) {
+				const relation = { sourceIndex, targetIndex };
+				if (
+					resolvedNodes.has(sourceIndex) &&
+					resolvedNodes.has(targetIndex)
+				) {
+					restorableRelations.push(relation);
+				} else {
+					skippedRelations.push(relation);
+				}
+			}
+		}
+
+		return {
+			resolvedNodes,
+			missingNodes,
+			conflictingNodes,
+			extraNotePaths,
+			restorableRelations,
+			skippedRelations,
+			snapshotNodeCount: snapshot.nodes.length,
+			vaultNoteCount: scope === 'all'
+				? context.notes.length
+				: this.app.vault.getMarkdownFiles().length,
+			scopeNoteCount: context.notes.length,
+			totalRelationCount: restorableRelations.length + skippedRelations.length,
+		};
 	}
 
 	/**
