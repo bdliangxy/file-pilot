@@ -1,4 +1,9 @@
-import type { FileGraphService } from './file-graph-service';
+import type {
+	FileGraphService,
+	GraphResolutionResult,
+	GraphRollbackFailure,
+	GraphUpdatePlan,
+} from './file-graph-service';
 import type { FileGraphStorage } from '../data/file-graph-storage';
 import type { PluginStateService } from '../data/plugin-state-service';
 import type { PortalTreeNode } from '../utils/portal-tree-utils';
@@ -7,7 +12,27 @@ import {
 	DEFAULT_GRAPH_NAME,
 	areGraphRelationsEqual,
 	getGraphScope,
+	type GraphScope,
+	type GraphSnapshot,
+	type GraphState,
 } from '../data/file-graph-data';
+
+export type GraphApplyResult =
+	| {
+		status: 'success';
+		resolution: GraphResolutionResult;
+		updatedNoteCount: number;
+		unchangedNoteCount: number;
+	}
+	| {
+		status: 'failure';
+		stage: 'prepare' | 'write' | 'state';
+		error: unknown;
+		resolution?: GraphResolutionResult;
+		failedNotePath?: string;
+		rollbackFailures: GraphRollbackFailure[];
+		stateRecoveryError?: unknown;
+	};
 
 export type GraphChangeCheckResult =
 	| { status: 'unchanged'; name: string }
@@ -43,6 +68,101 @@ export class FileGraphWorkflowService {
 		private readonly storage: FileGraphStorage,
 		private readonly stateService: PluginStateService,
 	) { }
+
+	/**
+	 * Apply a snapshot and commit the working graph state.
+	 * The caller owns the exclusive lock and provides the target snapshot.
+	 */
+	async applyGraphSnapshot(
+		snapshot: GraphSnapshot,
+		resolutionScope: GraphScope,
+		coverageScope: GraphScope,
+		targetGraphName: string | null,
+	): Promise<GraphApplyResult> {
+		let previousState: GraphState;
+		let resolution: GraphResolutionResult | undefined;
+		let plan: GraphUpdatePlan;
+		try {
+			previousState = this.stateService.getGraphState();
+			resolution = this.graphService.resolveGraphSnapshot(snapshot, resolutionScope);
+			plan = await this.graphService.buildGraphUpdatePlan(resolution, coverageScope);
+
+			// Persist the dirty flag before changing any managed links.
+			if (plan.updates.length > 0) {
+				await this.stateService.markGraphDirty();
+			}
+		} catch (error) {
+			return {
+				status: 'failure',
+				stage: 'prepare',
+				error,
+				...(resolution === undefined ? {} : { resolution }),
+				rollbackFailures: [],
+			};
+		}
+
+		const execution = await this.graphService.executeGraphUpdatePlan(plan);
+		if (execution.status === 'failure') {
+			// The executor has already attempted to restore the affected notes.
+			const recovery = await this.recoverGraphState(previousState, execution.rollbackFailures);
+			return {
+				status: 'failure',
+				stage: 'write',
+				error: execution.error,
+				resolution,
+				failedNotePath: execution.failedNotePath,
+				rollbackFailures: execution.rollbackFailures,
+				...recovery,
+			};
+		}
+
+		const dirty =
+			targetGraphName === null ||
+			resolution.missingNodes.length > 0 ||
+			resolution.conflictingNodes.length > 0;
+		try {
+			await this.stateService.setGraphState(targetGraphName, dirty);
+		} catch (error) {
+			// All planned writes succeeded, but the working graph state was not committed.
+			const rollbackFailures = await this.graphService.rollbackGraphUpdates(plan.updates);
+			const recovery = await this.recoverGraphState(previousState, rollbackFailures);
+			return {
+				status: 'failure',
+				stage: 'state',
+				error,
+				resolution,
+				rollbackFailures,
+				...recovery,
+			};
+		}
+
+		return {
+			status: 'success',
+			resolution,
+			updatedNoteCount: execution.updatedNoteCount,
+			unchangedNoteCount: execution.unchangedNoteCount,
+		};
+	}
+
+	/** Restore the previous binding, or unbind a graph that could not be fully restored. */
+	private async recoverGraphState(
+		previousState: GraphState,
+		rollbackFailures: readonly GraphRollbackFailure[],
+	): Promise<{ stateRecoveryError?: unknown }> {
+		try {
+			if (rollbackFailures.length > 0) {
+				await this.stateService.setGraphState(null, true);
+			} else {
+				await this.stateService.setGraphState(
+					previousState.activeGraphName,
+					previousState.graphDirty,
+				);
+			}
+			return {};
+		} catch (stateRecoveryError) {
+			return { stateRecoveryError };
+		}
+	}
 
 	/**
 	 * Check for unsaved graph changes, using the dirty flag before reading notes.

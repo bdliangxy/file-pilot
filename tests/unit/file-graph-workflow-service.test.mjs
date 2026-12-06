@@ -79,6 +79,366 @@ function assertState(f, name, dirty) {
     assert.equal(f.persisted().graphData.graphDirty, dirty);
 }
 
+// Use the real state service and stub only the graph operation boundaries.
+async function applicationFixture(t, name = DEFAULT, dirty = false) {
+    const f = await fixture(t, name, dirty);
+    const source = { path: 'A.md' };
+    const target = { path: 'Project.md' };
+    const resolution = {
+        resolvedNodes: new Map([[0, target], [1, source]]),
+        missingNodes: [],
+        conflictingNodes: [],
+        extraNotePaths: ['Extra.md'],
+        restorableRelations: [{ sourceIndex: 1, targetIndex: 0 }],
+        skippedRelations: [],
+        snapshotNodeCount: 2,
+        vaultNoteCount: 3,
+        scopeNoteCount: 3,
+        totalRelationCount: 1,
+    };
+    const updatePlan = {
+        updates: [{ note: source, previousLinks: undefined, nextLinks: ['[[Project]]'] }],
+        unchangedNoteCount: 2,
+    };
+    f.graph.resolveGraphSnapshot = (snapshot, scope) => {
+        f.calls.push(['resolve', snapshot, scope]);
+        return resolution;
+    };
+    f.graph.buildGraphUpdatePlan = async (value, scope) => {
+        assert.strictEqual(value, resolution);
+        f.calls.push(['plan', scope]);
+        return updatePlan;
+    };
+    f.graph.executeGraphUpdatePlan = async value => {
+        assert.strictEqual(value, updatePlan);
+        f.calls.push(['execute']);
+        return {
+            status: 'success',
+            updatedNoteCount: updatePlan.updates.length,
+            unchangedNoteCount: updatePlan.unchangedNoteCount,
+        };
+    };
+    f.graph.rollbackGraphUpdates = async updates => {
+        assert.strictEqual(updates, updatePlan.updates);
+        f.calls.push(['rollback']);
+        return [];
+    };
+    return { ...f, resolution, updatePlan };
+}
+
+test('unified application resolves and plans independently, persists dirty before writes and commits the target last', async t => {
+    const f = await applicationFixture(t, 'Custom');
+    const execute = f.graph.executeGraphUpdatePlan;
+    f.graph.executeGraphUpdatePlan = async plan => {
+        assertState(f, 'Custom', true);
+        return execute(plan);
+    };
+
+    const result = await f.service.applyGraphSnapshot(next, 'location', 'all', DEFAULT);
+
+    assert.deepEqual(result, {
+        status: 'success', resolution: f.resolution, updatedNoteCount: 1, unchangedNoteCount: 2,
+    });
+    assert.strictEqual(result.resolution, f.resolution);
+    assert.deepEqual(f.calls, [
+        ['resolve', next, 'location'], ['plan', 'all'],
+        ['state', 'Custom', true], ['execute'], ['state', DEFAULT, false],
+    ]);
+    assertState(f, DEFAULT, false);
+    assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+    assert.deepEqual(await f.storage.loadGraph('Custom'), complete);
+});
+
+test('unified application marks partial recovery dirty for missing and conflicting nodes independently', async t => {
+    for (const kind of ['missing', 'conflicting']) {
+        const f = await applicationFixture(t, DEFAULT);
+        const snapshot = {
+            ...next,
+            nodes: [...next.nodes, { path: kind === 'missing' ? 'Deleted.md' : 'Old-A.md', ...(kind === 'conflicting' ? { fileId: 'a' } : {}) }],
+            relations: { 1: [0], 2: [0] },
+        };
+        f.resolution.snapshotNodeCount = 3;
+        f.resolution.totalRelationCount = 2;
+        f.resolution.skippedRelations = [{ sourceIndex: 2, targetIndex: 0 }];
+        if (kind === 'missing') {
+            f.resolution.missingNodes = [2];
+        } else {
+            f.resolution.conflictingNodes = [{ path: 'A.md', nodeIndices: [1, 2] }];
+            f.resolution.resolvedNodes.delete(1);
+            f.resolution.restorableRelations = [];
+            f.resolution.skippedRelations.unshift({ sourceIndex: 1, targetIndex: 0 });
+            f.updatePlan.updates[0].previousLinks = ['[[Project]]'];
+            f.updatePlan.updates[0].nextLinks = [];
+        }
+
+        const result = await f.service.applyGraphSnapshot(snapshot, 'all', 'all', 'Custom');
+
+        assert.deepEqual(result, {
+            status: 'success', resolution: f.resolution, updatedNoteCount: 1, unchangedNoteCount: 2,
+        });
+        assert.deepEqual(f.calls, [
+            ['resolve', snapshot, 'all'], ['plan', 'all'],
+            ['state', DEFAULT, true], ['execute'], ['state', 'Custom', true],
+        ]);
+        assertState(f, 'Custom', true);
+    }
+});
+
+test('unified application commits an empty update plan without marking the old graph dirty', async t => {
+    const f = await applicationFixture(t, 'Custom');
+    f.updatePlan.updates = [];
+    f.updatePlan.unchangedNoteCount = 3;
+
+    const result = await f.service.applyGraphSnapshot(next, 'location', 'location', DEFAULT);
+
+    assert.deepEqual(result, {
+        status: 'success', resolution: f.resolution, updatedNoteCount: 0, unchangedNoteCount: 3,
+    });
+    assert.deepEqual(f.calls, [
+        ['resolve', next, 'location'], ['plan', 'location'], ['execute'], ['state', DEFAULT, false],
+    ]);
+    assertState(f, DEFAULT, false);
+});
+
+test('unified application leaves a new unbound graph dirty even when its update plan is empty', async t => {
+    const f = await applicationFixture(t, 'Custom');
+    Object.assign(f.resolution, {
+        resolvedNodes: new Map(), restorableRelations: [], snapshotNodeCount: 0,
+        totalRelationCount: 0, extraNotePaths: ['Project.md', 'A.md', 'Extra.md'],
+    });
+    f.updatePlan.updates = [];
+    f.updatePlan.unchangedNoteCount = 3;
+
+    assert.deepEqual(await f.service.applyGraphSnapshot(empty, 'all', 'all', null), {
+        status: 'success', resolution: f.resolution, updatedNoteCount: 0, unchangedNoteCount: 3,
+    });
+    assert.deepEqual(f.calls, [
+        ['resolve', empty, 'all'], ['plan', 'all'], ['execute'], ['state', null, true],
+    ]);
+    assertState(f, null, true);
+});
+
+test('unified application reports resolution and planning failures without writing or changing state', async t => {
+    const f = await applicationFixture(t, 'Custom');
+    const error = new Error('Preparation failed');
+    const resolve = f.graph.resolveGraphSnapshot;
+    f.graph.resolveGraphSnapshot = () => { throw error; };
+    assert.deepEqual(await f.service.applyGraphSnapshot(next, 'all', 'all', DEFAULT), {
+        status: 'failure', stage: 'prepare', error, rollbackFailures: [],
+    });
+    assert.deepEqual(f.calls, []);
+    assertState(f, 'Custom', false);
+
+    f.graph.resolveGraphSnapshot = resolve;
+    f.graph.buildGraphUpdatePlan = async () => { throw error; };
+    assert.deepEqual(await f.service.applyGraphSnapshot(next, 'all', 'all', DEFAULT), {
+        status: 'failure', stage: 'prepare', error, resolution: f.resolution, rollbackFailures: [],
+    });
+    assert.deepEqual(f.calls, [['resolve', next, 'all']]);
+    assertState(f, 'Custom', false);
+});
+
+test('unified application stops before note execution when dirty persistence fails', async t => {
+    const f = await applicationFixture(t, 'Custom');
+    const error = new Error('Dirty persistence failed');
+    f.adapter.saveData = async data => {
+        f.calls.push(['failedState', data.graphData.activeGraphName, data.graphData.graphDirty]);
+        throw error;
+    };
+
+    assert.deepEqual(await f.service.applyGraphSnapshot(next, 'all', 'all', DEFAULT), {
+        status: 'failure', stage: 'prepare', error, resolution: f.resolution, rollbackFailures: [],
+    });
+    assert.deepEqual(f.calls, [
+        ['resolve', next, 'all'], ['plan', 'all'], ['failedState', 'Custom', true],
+    ]);
+    assertState(f, 'Custom', false);
+});
+
+test('unified application restores the original binding and dirty flag after a fully rolled back write failure', async t => {
+    for (const [name, dirty] of [['Custom', false], [DEFAULT, true], [null, false]]) {
+        const f = await applicationFixture(t, name, dirty);
+        const error = new Error('Write failed');
+        f.graph.executeGraphUpdatePlan = async plan => {
+            assert.strictEqual(plan, f.updatePlan);
+            assertState(f, name, true);
+            f.calls.push(['execute']);
+            return { status: 'failure', failedNotePath: 'A.md', error, rollbackFailures: [] };
+        };
+
+        assert.deepEqual(await f.service.applyGraphSnapshot(next, 'location', 'all', DEFAULT), {
+            status: 'failure', stage: 'write', error, resolution: f.resolution,
+            failedNotePath: 'A.md', rollbackFailures: [],
+        });
+        assert.deepEqual(f.calls, [
+            ['resolve', next, 'location'], ['plan', 'all'],
+            ...(dirty ? [] : [['state', name, true]]),
+            ['execute'],
+            ...(dirty ? [] : [['state', name, false]]),
+        ]);
+        assertState(f, name, dirty);
+    }
+});
+
+test('unified application unbinds a graph after incomplete write rollback without rolling back twice', async t => {
+    const f = await applicationFixture(t, 'Custom');
+    const error = new Error('Write failed');
+    const rollbackFailures = [{ path: 'A.md', error: new Error('Rollback failed') }];
+    f.graph.executeGraphUpdatePlan = async () => {
+        f.calls.push(['execute']);
+        return { status: 'failure', failedNotePath: 'A.md', error, rollbackFailures };
+    };
+
+    assert.deepEqual(await f.service.applyGraphSnapshot(next, 'all', 'all', DEFAULT), {
+        status: 'failure', stage: 'write', error, resolution: f.resolution,
+        failedNotePath: 'A.md', rollbackFailures,
+    });
+    assert.deepEqual(f.calls, [
+        ['resolve', next, 'all'], ['plan', 'all'], ['state', 'Custom', true],
+        ['execute'], ['state', null, true],
+    ]);
+    assertState(f, null, true);
+    assert.deepEqual(await f.storage.loadGraph('Custom'), complete);
+});
+
+test('unified application rolls back all written notes if final graph state persistence fails', async t => {
+    const f = await applicationFixture(t, 'Custom');
+    const error = new Error('Target state failed');
+    const save = f.adapter.saveData;
+    f.adapter.saveData = async data => {
+        if (data.graphData.activeGraphName === DEFAULT) {
+            f.calls.push(['failedState', DEFAULT, false]);
+            throw error;
+        }
+        return save(data);
+    };
+
+    assert.deepEqual(await f.service.applyGraphSnapshot(next, 'location', 'all', DEFAULT), {
+        status: 'failure', stage: 'state', error, resolution: f.resolution, rollbackFailures: [],
+    });
+    assert.deepEqual(f.calls, [
+        ['resolve', next, 'location'], ['plan', 'all'], ['state', 'Custom', true],
+        ['execute'], ['failedState', DEFAULT, false], ['rollback'], ['state', 'Custom', false],
+    ]);
+    assertState(f, 'Custom', false);
+});
+
+test('unified application unbinds the graph when final state persistence and note rollback both fail', async t => {
+    const f = await applicationFixture(t, 'Custom');
+    const error = new Error('Target state failed');
+    const rollbackFailures = [{ path: 'A.md', error: new Error('Rollback failed') }];
+    const save = f.adapter.saveData;
+    f.adapter.saveData = async data => {
+        if (data.graphData.activeGraphName === DEFAULT) throw error;
+        return save(data);
+    };
+    f.graph.rollbackGraphUpdates = async updates => {
+        assert.strictEqual(updates, f.updatePlan.updates);
+        f.calls.push(['rollback']);
+        return rollbackFailures;
+    };
+
+    assert.deepEqual(await f.service.applyGraphSnapshot(next, 'location', 'all', DEFAULT), {
+        status: 'failure', stage: 'state', error, resolution: f.resolution, rollbackFailures,
+    });
+    assert.deepEqual(f.calls, [
+        ['resolve', next, 'location'], ['plan', 'all'], ['state', 'Custom', true],
+        ['execute'], ['rollback'], ['state', null, true],
+    ]);
+    assertState(f, null, true);
+});
+
+test('unified application preserves both write and recovery errors when restoring the prior state fails', async t => {
+    const f = await applicationFixture(t, 'Custom');
+    const error = new Error('Write failed');
+    const stateRecoveryError = new Error('State recovery failed');
+    const save = f.adapter.saveData;
+    f.adapter.saveData = async data => {
+        if (!data.graphData.graphDirty) {
+            f.calls.push(['failedRecovery', 'Custom', false]);
+            throw stateRecoveryError;
+        }
+        return save(data);
+    };
+    f.graph.executeGraphUpdatePlan = async () => {
+        f.calls.push(['execute']);
+        return { status: 'failure', failedNotePath: 'A.md', error, rollbackFailures: [] };
+    };
+
+    assert.deepEqual(await f.service.applyGraphSnapshot(next, 'all', 'all', DEFAULT), {
+        status: 'failure', stage: 'write', error, resolution: f.resolution,
+        failedNotePath: 'A.md', rollbackFailures: [], stateRecoveryError,
+    });
+    assert.deepEqual(f.calls, [
+        ['resolve', next, 'all'], ['plan', 'all'], ['state', 'Custom', true],
+        ['execute'], ['failedRecovery', 'Custom', false],
+    ]);
+    assertState(f, 'Custom', true);
+});
+
+test('unified application retains the last persisted dirty state if target commit and unbinding fail', async t => {
+    const f = await applicationFixture(t, 'Custom');
+    const error = new Error('Target state failed');
+    const stateRecoveryError = new Error('Unbinding failed');
+    const rollbackFailures = [{ path: 'A.md', error: new Error('Rollback failed') }];
+    const save = f.adapter.saveData;
+    f.adapter.saveData = async data => {
+        const name = data.graphData.activeGraphName;
+        if (name === DEFAULT || name === null) {
+            f.calls.push(['failedState', name, data.graphData.graphDirty]);
+            throw name === DEFAULT ? error : stateRecoveryError;
+        }
+        return save(data);
+    };
+    f.graph.rollbackGraphUpdates = async updates => {
+        assert.strictEqual(updates, f.updatePlan.updates);
+        f.calls.push(['rollback']);
+        return rollbackFailures;
+    };
+
+    assert.deepEqual(await f.service.applyGraphSnapshot(next, 'location', 'all', DEFAULT), {
+        status: 'failure', stage: 'state', error, resolution: f.resolution, rollbackFailures, stateRecoveryError,
+    });
+    assert.deepEqual(f.calls, [
+        ['resolve', next, 'location'], ['plan', 'all'], ['state', 'Custom', true],
+        ['execute'], ['failedState', DEFAULT, false], ['rollback'], ['failedState', null, true],
+    ]);
+    assertState(f, 'Custom', true);
+});
+
+test('unified application preserves a previously dirty default state and new saved baseline after failed application', async t => {
+    const f = await applicationFixture(t, DEFAULT, true);
+    await f.storage.saveDefaultGraph(next);
+    f.calls.length = 0;
+    const error = new Error('Write failed');
+    f.graph.executeGraphUpdatePlan = async () => {
+        f.calls.push(['execute']);
+        return { status: 'failure', failedNotePath: 'A.md', error, rollbackFailures: [] };
+    };
+
+    assert.deepEqual(await f.service.applyGraphSnapshot(next, 'location', 'location', DEFAULT), {
+        status: 'failure', stage: 'write', error, resolution: f.resolution,
+        failedNotePath: 'A.md', rollbackFailures: [],
+    });
+    assert.deepEqual(f.calls, [['resolve', next, 'location'], ['plan', 'location'], ['execute']]);
+    assertState(f, DEFAULT, true);
+    assert.deepEqual(await f.storage.loadGraph(DEFAULT), next);
+});
+
+test('unified application handles final state failure with no planned note writes', async t => {
+    const f = await applicationFixture(t, 'Custom');
+    f.updatePlan.updates = [];
+    f.updatePlan.unchangedNoteCount = 3;
+    const error = new Error('Target state failed');
+    f.adapter.saveData = async () => { throw error; };
+
+    assert.deepEqual(await f.service.applyGraphSnapshot(next, 'location', 'all', DEFAULT), {
+        status: 'failure', stage: 'state', error, resolution: f.resolution, rollbackFailures: [],
+    });
+    assert.deepEqual(f.calls, [['resolve', next, 'location'], ['plan', 'all'], ['execute'], ['rollback']]);
+    assertState(f, 'Custom', false);
+});
+
 test('preparation preserves custom and dirty unbound working graphs without any graph reads', async t => {
     const f = await fixture(t);
     for (const [name, dirty] of [['Custom', false], ['Custom', true], [null, true]]) {
