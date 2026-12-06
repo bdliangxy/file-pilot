@@ -58,6 +58,17 @@ export interface GraphResolutionResult {
 	totalRelationCount: number;
 }
 
+export interface GraphNoteUpdate {
+	note: TFile;
+	previousLinks: string[] | undefined;
+	nextLinks: string[];
+}
+
+export interface GraphUpdatePlan {
+	updates: GraphNoteUpdate[];
+	unchangedNoteCount: number;
+}
+
 export interface LocationGraphPlan {
 	snapshot: GraphSnapshot;
 	portalPath: string;
@@ -269,6 +280,140 @@ export class FileGraphService {
 		};
 	}
 
+	/** Build outgoing links from relationships that passed snapshot resolution. */
+	private buildTargetLinks(
+		resolution: GraphResolutionResult,
+	): Map<string, Map<string, string>> {
+		const targetLinks = new Map<string, Map<string, string>>();
+		for (const { sourceIndex, targetIndex } of resolution.restorableRelations) {
+			const source = resolution.resolvedNodes.get(sourceIndex);
+			const target = resolution.resolvedNodes.get(targetIndex);
+			if (source === undefined || target === undefined) {
+				throw new Error('Restorable relationship has an unresolved endpoint');
+			}
+
+			const linktext = this.app.metadataCache.fileToLinktext(
+				target,
+				source.path,
+				true,
+			);
+			const link = `[[${linktext}]]`;
+			const links = targetLinks.get(source.path);
+			if (links === undefined) {
+				targetLinks.set(source.path, new Map([[target.path, link]]));
+			} else {
+				links.set(target.path, link);
+			}
+		}
+		return targetLinks;
+	}
+
+	/** Read the current managed links from the note, preserving property absence. */
+	private async readNoteLinks(note: TFile): Promise<string[] | undefined> {
+		const content = await this.app.vault.read(note);
+		const info = getFrontMatterInfo(content);
+
+		let parsed: unknown = {};
+		if (info.exists) {
+			try {
+				parsed = parseYaml(info.frontmatter) ?? {};
+			} catch {
+				throw new FilePilotError(
+					'FILE_GRAPH_FRONTMATTER_INVALID',
+					`Invalid Frontmatter: ${note.path}`,
+				);
+			}
+		}
+		if (
+			typeof parsed !== 'object' ||
+			parsed === null ||
+			Array.isArray(parsed)
+		) {
+			throw new FilePilotError(
+				'FILE_GRAPH_FRONTMATTER_INVALID',
+				`Invalid Frontmatter properties: ${note.path}`,
+			);
+		}
+
+		const raw = (parsed as Record<string, unknown>)[GRAPH_LINKS_PROPERTY];
+		if (raw === undefined) {
+			return undefined;
+		}
+		if (
+			!Array.isArray(raw) ||
+			!raw.every((value: unknown): value is string => typeof value === 'string')
+		) {
+			throw new FilePilotError(
+				'FILE_GRAPH_FRONTMATTER_INVALID',
+				`Invalid graph links: ${note.path}`,
+			);
+		}
+		return raw;
+	}
+
+	/**
+	 * Plan relationship replacement without modifying notes or graph state.
+	 * The scope controls coverage, independently of snapshot resolution.
+	 * The calling operation owns the exclusive lock.
+	 */
+	async buildGraphUpdatePlan(
+		resolution: GraphResolutionResult,
+		scope: GraphScope,
+	): Promise<GraphUpdatePlan> {
+		const targetLinks = this.buildTargetLinks(resolution);
+		const { notes, identities } = this.getGraphNodeContext(scope);
+		const updates: GraphNoteUpdate[] = [];
+		let unchangedNoteCount = 0;
+
+		for (const note of notes) {
+			const previousLinks = await this.readNoteLinks(note);
+			const desiredLinks = targetLinks.get(note.path) ?? new Map<string, string>();
+			const currentTargets = new Set<string>();
+			const preserved: string[] = [];
+			let hasInvalidLink = false;
+
+			for (const link of previousLinks ?? []) {
+				const target = this.resolveManagedLink(note, link);
+				if (
+					target !== null &&
+					target.extension === 'md' &&
+					identities.has(target.path)
+				) {
+					currentTargets.add(target.path);
+				} else if (scope === 'location') {
+					// Keep out-of-scope and unresolved links during location synchronization.
+					preserved.push(link);
+				} else {
+					// Full replacement must remove links that cannot be resolved.
+					hasInvalidLink = true;
+				}
+			}
+
+			// Compare destination sets rather than wikilink text or array order.
+			if (
+				!hasInvalidLink &&
+				currentTargets.size === desiredLinks.size &&
+				Array.from(currentTargets).every(path => desiredLinks.has(path))
+			) {
+				unchangedNoteCount++;
+				continue;
+			}
+
+			const preservedSet = new Set(preserved);
+			const nextLinks = [
+				...Array.from(desiredLinks.values()).filter(link => !preservedSet.has(link)),
+				...preserved,
+			];
+			updates.push({
+				note,
+				previousLinks,
+				nextLinks,
+			});
+		}
+
+		return { updates, unchangedNoteCount };
+	}
+
 	/**
 	 * Capture File Pilot relationships within the requested graph scope.
 	 * Only nodes participating in captured relationships are stored.
@@ -285,61 +430,9 @@ export class FileGraphService {
 
 		// Read only notes belonging to the snapshot scope.
 		for (const note of notes) {
-			const content = await this.app.vault.read(note);
-
-			const info = getFrontMatterInfo(content);
-
-			let parsed: unknown = {};
-
-			if (info.exists) {
-				try {
-					parsed = parseYaml(info.frontmatter) ?? {};
-				} catch {
-					throw new FilePilotError(
-						'FILE_GRAPH_FRONTMATTER_INVALID',
-						`Invalid Frontmatter: ${note.path}`,
-					);
-				}
-			}
-
-			if (
-				typeof parsed !== 'object' ||
-				parsed === null ||
-				Array.isArray(parsed)
-			) {
-				throw new FilePilotError(
-					'FILE_GRAPH_FRONTMATTER_INVALID',
-					`Invalid Frontmatter: ${note.path}`,
-				);
-			}
-
-			const properties =
-				parsed as Record<string, unknown>;
-
-			const raw = properties[GRAPH_LINKS_PROPERTY];
-
-			if (raw === undefined) {
-				continue;
-			}
-
-			if (
-				!Array.isArray(raw) ||
-				!raw.every(
-					(value: unknown): value is string =>
-						typeof value === 'string',
-				)
-			) {
-				throw new FilePilotError(
-					'FILE_GRAPH_FRONTMATTER_INVALID',
-					`Invalid graph links: ${note.path}`,
-				);
-			}
-
-			if (raw.length > 0) {
-				sourceLinks.push({
-					note,
-					links: raw,
-				});
+			const links = await this.readNoteLinks(note);
+			if (links !== undefined && links.length > 0) {
+				sourceLinks.push({ note, links });
 			}
 		}
 
@@ -671,32 +764,7 @@ export class FileGraphService {
 		links: readonly string[],
 		snapshotPaths: ReadonlySet<string>,
 	): Promise<boolean> {
-		const content = await this.app.vault.read(note);
-		const info = getFrontMatterInfo(content);
-
-		let parsed: unknown = {};
-
-		if (info.exists) {
-			try {
-				parsed = parseYaml(info.frontmatter) ?? {};
-			} catch {
-				throw new FilePilotError(
-					'FILE_GRAPH_FRONTMATTER_INVALID',
-					`Invalid Frontmatter: ${note.path}`,
-				);
-			}
-		}
-
-		if (
-			typeof parsed !== 'object' ||
-			parsed === null ||
-			Array.isArray(parsed)
-		) {
-			throw new FilePilotError(
-				'FILE_GRAPH_FRONTMATTER_INVALID',
-				`Invalid Frontmatter properties: ${note.path}`,
-			);
-		}
+		const previousLinks = await this.readNoteLinks(note);
 
 		const getUpdatedLinks = (raw: unknown): string[] | null => {
 			if (raw === undefined) {
@@ -744,8 +812,7 @@ export class FileGraphService {
 				: nextLinks;
 		};
 
-		const properties = parsed as Record<string, unknown>;
-		if (getUpdatedLinks(properties[GRAPH_LINKS_PROPERTY]) === null) {
+		if (getUpdatedLinks(previousLinks) === null) {
 			return false;
 		}
 

@@ -563,6 +563,319 @@ test('snapshot resolution does not mutate the snapshot, read note bodies, write 
     assert.deepEqual(f.dataWrites, []);
 });
 
+test('builds a directed graph update plan from resolved current note identities without writing', async () => {
+    const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/renamed.md' });
+    const f = await createFixture({
+        records: [record],
+        extraFiles: { 'Plan.md': '# Plan', 'Isolated.md': '# Isolated' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [
+            { path: 'Project.md' },
+            { path: 'ShadowNotes/old.md', fileId: record.id },
+            { path: 'Plan.md' },
+        ],
+        relations: { 0: [1, 2], 1: [2], 2: [0] },
+    };
+    const original = structuredClone(snapshot);
+    const resolution = f.service.resolveGraphSnapshot(snapshot, 'all');
+    const contents = new Map(f.contents);
+    const state = f.stateService.getGraphState();
+    f.app.fileManager.processFrontMatter = () => assert.fail('Planning must not write notes');
+    f.stateService.markGraphDirty = () => assert.fail('Planning must not mark the graph dirty');
+    f.stateService.setGraphState = () => assert.fail('Planning must not change graph state');
+
+    const plan = await f.service.buildGraphUpdatePlan(resolution, 'all');
+
+    assert.deepEqual(plan, {
+        updates: [
+            { note: f.entries.get('Project.md'), previousLinks: undefined, nextLinks: ['[[ShadowNotes/renamed]]', '[[Plan]]'] },
+            { note: f.entries.get(record.shadowNotePath), previousLinks: undefined, nextLinks: ['[[Plan]]'] },
+            { note: f.entries.get('Plan.md'), previousLinks: undefined, nextLinks: ['[[Project]]'] },
+        ],
+        unchangedNoteCount: 1,
+    });
+    assert.deepEqual(f.linkCalls, [
+        { file: f.entries.get(record.shadowNotePath), sourcePath: 'Project.md', omitMdExtension: true },
+        { file: f.entries.get('Plan.md'), sourcePath: 'Project.md', omitMdExtension: true },
+        { file: f.entries.get('Plan.md'), sourcePath: record.shadowNotePath, omitMdExtension: true },
+        { file: f.entries.get('Project.md'), sourcePath: 'Plan.md', omitMdExtension: true },
+    ]);
+    assert.deepEqual(snapshot, original);
+    assert.deepEqual(resolution, f.service.resolveGraphSnapshot(snapshot, 'all'));
+    assert.deepEqual(f.contents, contents);
+    assert.deepEqual(f.stateService.getGraphState(), state);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('full replacement skips conflicting and missing target relations but clears old links on all affected notes', async () => {
+    const first = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/shared.md' });
+    const second = makeFileRecord('File00000002', { path: 'docs/other.pdf', shadowNotePath: first.shadowNotePath });
+    const f = await createFixture({
+        records: [first, second],
+        portalContent: '---\nfile-pilot-links: ["[[ShadowNotes/shared]]", "[[Deleted]]"]\n---\n',
+        noteContents: { [first.shadowNotePath]: '---\nfile-pilot-links: ["[[Project]]"]\n---\n' },
+        extraFiles: {
+            'Plan.md': '---\nfile-pilot-links: ["[[ShadowNotes/shared]]"]\n---\n',
+            'Extra.md': '---\nfile-pilot-links: ["[[Plan]]"]\n---\n',
+        },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [
+            { path: 'Project.md' },
+            { path: 'ShadowNotes/old-a.md', fileId: first.id },
+            { path: 'ShadowNotes/old-b.md', fileId: second.id },
+            { path: 'Deleted.md' },
+            { path: 'Plan.md' },
+        ],
+        relations: { 0: [1, 3, 4], 1: [4], 2: [0], 4: [2, 3] },
+    };
+    const resolution = f.service.resolveGraphSnapshot(snapshot, 'all');
+    assert.deepEqual(resolution.conflictingNodes, [{ path: first.shadowNotePath, nodeIndices: [1, 2] }]);
+    assert.deepEqual(resolution.missingNodes, [3]);
+    assert.deepEqual(resolution.restorableRelations, [{ sourceIndex: 0, targetIndex: 4 }]);
+
+    const plan = await f.service.buildGraphUpdatePlan(resolution, 'all');
+
+    assert.deepEqual(plan, {
+        updates: [
+            { note: f.entries.get('Project.md'), previousLinks: ['[[ShadowNotes/shared]]', '[[Deleted]]'], nextLinks: ['[[Plan]]'] },
+            { note: f.entries.get(first.shadowNotePath), previousLinks: ['[[Project]]'], nextLinks: [] },
+            { note: f.entries.get('Plan.md'), previousLinks: ['[[ShadowNotes/shared]]'], nextLinks: [] },
+            { note: f.entries.get('Extra.md'), previousLinks: ['[[Plan]]'], nextLinks: [] },
+        ],
+        unchangedNoteCount: 0,
+    });
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('full replacement skips semantically equivalent links regardless of order, aliases, spelling or duplicates', async () => {
+    const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/report.md' });
+    const f = await createFixture({
+        records: [record],
+        portalContent: '---\nfile-pilot-links: ["[[Plan|Alias]]", "[[report]]", "[[ShadowNotes/report.md]]"]\n---\n',
+        extraFiles: { 'Plan.md': '# Plan' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [{ path: 'Project.md' }, { path: record.shadowNotePath, fileId: record.id }, { path: 'Plan.md' }],
+        relations: { 0: [1, 2] },
+    };
+
+    const plan = await f.service.buildGraphUpdatePlan(f.service.resolveGraphSnapshot(snapshot, 'all'), 'all');
+
+    assert.deepEqual(plan, { updates: [], unchangedNoteCount: 3 });
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('full replacement removes unresolved, non-Markdown and malformed old links even when valid relationships match', async () => {
+    const old = ['[[Plan]]', '[[Missing]]', '[[Image.png]]', 'not a wikilink'];
+    const f = await createFixture({
+        portalContent: '---\n' + stringifyYaml({ 'file-pilot-links': old }) + '---\n',
+        extraFiles: { 'Plan.md': '# Plan', 'Image.png': '' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [{ path: 'Project.md' }, { path: 'Plan.md' }],
+        relations: { 0: [1] },
+    };
+
+    const plan = await f.service.buildGraphUpdatePlan(f.service.resolveGraphSnapshot(snapshot, 'all'), 'all');
+
+    assert.deepEqual(plan, {
+        updates: [{ note: f.entries.get('Project.md'), previousLinks: old, nextLinks: ['[[Plan]]'] }],
+        unchangedNoteCount: 1,
+    });
+    assert.deepEqual(f.writes, []);
+});
+
+test('an empty snapshot clears existing links without creating empty properties on untouched notes', async () => {
+    const f = await createFixture({
+        portalContent: '---\nfile-pilot-links: ["[[Plan]]"]\n---\n',
+        extraFiles: {
+            'Plan.md': '# Plan',
+            'Empty.md': '---\nfile-pilot-links: []\n---\n',
+            'MissingLink.md': '---\nfile-pilot-links: ["[[Deleted]]"]\n---\n',
+        },
+    });
+    const snapshot = { version: 1, nodes: [], relations: {} };
+
+    const plan = await f.service.buildGraphUpdatePlan(f.service.resolveGraphSnapshot(snapshot, 'all'), 'all');
+
+    assert.deepEqual(plan, {
+        updates: [
+            { note: f.entries.get('Project.md'), previousLinks: ['[[Plan]]'], nextLinks: [] },
+            { note: f.entries.get('MissingLink.md'), previousLinks: ['[[Deleted]]'], nextLinks: [] },
+        ],
+        unchangedNoteCount: 2,
+    });
+    assert.equal(Object.hasOwn(f.properties('Plan.md'), 'file-pilot-links'), false);
+    assert.deepEqual(f.properties('Empty.md')['file-pilot-links'], []);
+    assert.deepEqual(f.writes, []);
+});
+
+test('records an empty original property separately from a missing original property', async () => {
+    const f = await createFixture({
+        portalContent: '---\nfile-pilot-links: []\n---\n',
+        extraFiles: { 'Plan.md': '# Plan' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [{ path: 'Project.md' }, { path: 'Plan.md' }],
+        relations: { 0: [1], 1: [0] },
+    };
+
+    const plan = await f.service.buildGraphUpdatePlan(f.service.resolveGraphSnapshot(snapshot, 'all'), 'all');
+
+    assert.deepEqual(plan, {
+        updates: [
+            { note: f.entries.get('Project.md'), previousLinks: [], nextLinks: ['[[Plan]]'] },
+            { note: f.entries.get('Plan.md'), previousLinks: undefined, nextLinks: ['[[Project]]'] },
+        ],
+        unchangedNoteCount: 0,
+    });
+});
+
+test('location replacement clears obsolete scoped links while preserving outside and unresolved links', async () => {
+    const first = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/a.md' });
+    const second = makeFileRecord('File00000002', { path: 'docs/b.pdf', shadowNotePath: 'ShadowNotes/b.md' });
+    const f = await createFixture({
+        records: [first, second],
+        portalContent: '---\nfile-pilot-links: ["[[ShadowNotes/b]]", "[[Plan]]", "[[Deleted]]"]\n---\n',
+        noteContents: { [second.shadowNotePath]: '---\nfile-pilot-links: ["[[Project]]", "[[Plan]]"]\n---\n' },
+        extraFiles: { 'Plan.md': '---\nfile-pilot-links: ["[[Project]]"]\n---\n' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [{ path: 'Project.md' }, { path: first.shadowNotePath, fileId: first.id }],
+        relations: { 0: [1] },
+    };
+    const read = f.app.vault.read;
+    f.app.vault.read = async note => {
+        assert.notEqual(note.path, 'Plan.md');
+        return read(note);
+    };
+
+    const plan = await f.service.buildGraphUpdatePlan(f.service.resolveGraphSnapshot(snapshot, 'location'), 'location');
+
+    assert.deepEqual(plan, {
+        updates: [
+            { note: f.entries.get('Project.md'), previousLinks: ['[[ShadowNotes/b]]', '[[Plan]]', '[[Deleted]]'], nextLinks: ['[[ShadowNotes/a]]', '[[Plan]]', '[[Deleted]]'] },
+            { note: f.entries.get(second.shadowNotePath), previousLinks: ['[[Project]]', '[[Plan]]'], nextLinks: ['[[Plan]]'] },
+        ],
+        unchangedNoteCount: 1,
+    });
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('location replacement skips equivalent scoped relationships without rewriting preserved links', async () => {
+    const first = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/a.md' });
+    const second = makeFileRecord('File00000002', { path: 'docs/b.pdf', shadowNotePath: 'ShadowNotes/b.md' });
+    const f = await createFixture({
+        records: [first, second],
+        portalContent: '---\nfile-pilot-links: ["[[b]]", "[[Plan]]", "[[a|Alias]]", "[[Deleted]]"]\n---\n',
+        extraFiles: { 'Plan.md': '# Plan' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [{ path: 'Project.md' }, { path: first.shadowNotePath, fileId: first.id }, { path: second.shadowNotePath, fileId: second.id }],
+        relations: { 0: [1, 2] },
+    };
+
+    const plan = await f.service.buildGraphUpdatePlan(f.service.resolveGraphSnapshot(snapshot, 'location'), 'location');
+
+    assert.deepEqual(plan, { updates: [], unchangedNoteCount: 3 });
+});
+
+test('location resolution can drive full Vault replacement when switching to the default graph', async () => {
+    const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/report.md' });
+    const f = await createFixture({
+        records: [record],
+        portalContent: '---\nfile-pilot-links: ["[[report]]", "[[Plan]]"]\n---\n',
+        extraFiles: { 'Plan.md': '---\nfile-pilot-links: ["[[Project]]"]\n---\n' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [{ path: 'Project.md' }, { path: record.shadowNotePath, fileId: record.id }],
+        relations: { 0: [1] },
+    };
+    const resolution = f.service.resolveGraphSnapshot(snapshot, 'location');
+
+    const plan = await f.service.buildGraphUpdatePlan(resolution, 'all');
+
+    assert.deepEqual(plan, {
+        updates: [
+            { note: f.entries.get('Project.md'), previousLinks: ['[[report]]', '[[Plan]]'], nextLinks: ['[[ShadowNotes/report]]'] },
+            { note: f.entries.get('Plan.md'), previousLinks: ['[[Project]]'], nextLinks: [] },
+        ],
+        unchangedNoteCount: 1,
+    });
+});
+
+test('graph update planning rejects invalid YAML and managed property types before any write', async () => {
+    for (const content of [
+        '---\nfile-pilot-links: [\n---\n',
+        '---\n- invalid\n---\n',
+        '---\nfile-pilot-links: invalid\n---\n',
+        '---\nfile-pilot-links: [42]\n---\n',
+        '---\nfile-pilot-links: null\n---\n',
+    ]) {
+        const f = await createFixture({
+            portalContent: '---\nfile-pilot-links: ["[[Deleted]]"]\n---\n',
+            extraFiles: { 'Invalid.md': content },
+        });
+        const resolution = f.service.resolveGraphSnapshot({ version: 1, nodes: [], relations: {} }, 'all');
+        const before = new Map(f.contents);
+        await assert.rejects(f.service.buildGraphUpdatePlan(resolution, 'all'), { code: 'FILE_GRAPH_FRONTMATTER_INVALID' });
+        assert.deepEqual(f.contents, before);
+        assert.deepEqual(f.writes, []);
+        assert.deepEqual(f.dataWrites, []);
+    }
+});
+
+test('graph update planning propagates file read failures without changing notes or graph state', async () => {
+    const f = await createFixture({
+        portalContent: '---\nfile-pilot-links: ["[[Deleted]]"]\n---\n',
+        extraFiles: { 'Unreadable.md': '# Unreadable' },
+    });
+    const resolution = f.service.resolveGraphSnapshot({ version: 1, nodes: [], relations: {} }, 'all');
+    const error = new Error('Read failed');
+    const read = f.app.vault.read;
+    f.app.vault.read = async note => {
+        if (note.path === 'Unreadable.md') throw error;
+        return read(note);
+    };
+    const before = new Map(f.contents);
+    const state = f.stateService.getGraphState();
+
+    await assert.rejects(f.service.buildGraphUpdatePlan(resolution, 'all'), err => err === error);
+
+    assert.deepEqual(f.contents, before);
+    assert.deepEqual(f.stateService.getGraphState(), state);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('an inconsistent internal resolution result raises an internal error before reading notes', async () => {
+    const f = await createFixture();
+    const resolution = f.service.resolveGraphSnapshot({ version: 1, nodes: [], relations: {} }, 'all');
+    resolution.restorableRelations.push({ sourceIndex: 0, targetIndex: 1 });
+    f.app.vault.read = () => assert.fail('Inconsistent resolution must not read notes');
+
+    await assert.rejects(
+        f.service.buildGraphUpdatePlan(resolution, 'all'),
+        err => err instanceof Error && !(err instanceof FilePilotError) && err.message === 'Restorable relationship has an unresolved endpoint',
+    );
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
 test('writes the portal root and direct child relationships, including empty folders', async () => {
     const records = [
         makeFileRecord('report', { path: 'Docs/report.pdf', shadowNotePath: 'ShadowNotes/report.md' }),

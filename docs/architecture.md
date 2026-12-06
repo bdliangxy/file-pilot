@@ -43,7 +43,7 @@ flowchart TD
 
 ## File Graph
 
-PluginStateService provides FileRecord identity lookup. FileGraphService shares scope-aware node identity collection between graph capture and snapshot resolution. Snapshot resolution identifies missing and conflicting nodes, separates restorable and skipped directed relationships, and reports unmatched notes and scope counts without modifying the Vault or graph state. Applying a resolved snapshot is not yet connected.
+PluginStateService provides FileRecord identity lookup. FileGraphService shares scope-aware node identity collection between graph capture and snapshot resolution. Snapshot resolution identifies missing and conflicting nodes, separates restorable and skipped directed relationships, and reports unmatched notes and scope counts without modifying the Vault or graph state. FileGraphService also builds a read-only GraphUpdatePlan from restorable relationships. The plan uses an independent coverage scope, compares resolved destination sets, and records previous and desired managed links for changed notes, including obsolete links on conflicting or unmatched notes. Full Vault coverage replaces all managed links, while location coverage preserves out-of-scope and unresolved links. Graph capture, update planning and the existing location update share managed-link reading and validation. Batch execution and workflow integration of the new plan are not yet connected.
 
 ```mermaid
 flowchart TD
