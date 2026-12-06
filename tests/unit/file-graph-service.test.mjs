@@ -876,6 +876,243 @@ test('an inconsistent internal resolution result raises an internal error before
     assert.deepEqual(f.dataWrites, []);
 });
 
+test('executes a resolved graph update plan sequentially and preserves unrelated note content', async () => {
+    const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/report.md' });
+    const f = await createFixture({
+        records: [record],
+        portalContent: '---\ntitle: Project\nfile-pilot-links: ["[[Old]]"]\n---\n\n# Overview\n[[Unmanaged]]\n',
+        extraFiles: {
+            'Plan.md': '---\nfile-pilot-links: ["[[Project]]"]\ntags: [keep]\n---\n\n# Plan\n',
+            'Untouched.md': '# Untouched\n',
+        },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [{ path: 'Project.md' }, { path: record.shadowNotePath, fileId: record.id }, { path: 'Plan.md' }],
+        relations: { 0: [1], 1: [2] },
+    };
+    const plan = await f.service.buildGraphUpdatePlan(f.service.resolveGraphSnapshot(snapshot, 'all'), 'all');
+    const before = new Map(f.contents);
+    const state = f.stateService.getGraphState();
+    const originalUpdates = plan.updates.map(update => ({
+        ...update,
+        previousLinks: update.previousLinks?.slice(),
+        nextLinks: update.nextLinks.slice(),
+    }));
+    const process = f.app.fileManager.processFrontMatter;
+    let active = false;
+    f.app.fileManager.processFrontMatter = async (note, callback) => {
+        assert.equal(active, false, 'Writes must not overlap');
+        active = true;
+        try {
+            await Promise.resolve();
+            await process(note, callback);
+        } finally {
+            active = false;
+        }
+    };
+    f.app.vault.read = () => assert.fail('Execution must not read note bodies again');
+    f.app.metadataCache.getFirstLinkpathDest = () => assert.fail('Execution must not resolve links again');
+    f.stateService.markGraphDirty = () => assert.fail('Execution must not mark the graph dirty');
+    f.stateService.setGraphState = () => assert.fail('Execution must not change graph state');
+
+    const result = await f.service.executeGraphUpdatePlan(plan);
+
+    assert.deepEqual(result, { status: 'success', updatedNoteCount: 3, unchangedNoteCount: 1 });
+    assert.deepEqual(f.writes, ['Project.md', record.shadowNotePath, 'Plan.md']);
+    assert.deepEqual(f.properties('Project.md'), { title: 'Project', 'file-pilot-links': ['[[ShadowNotes/report]]'] });
+    assert.deepEqual(f.properties(record.shadowNotePath), {
+        'file-id': record.id, tags: ['preserved'], 'file-pilot-links': ['[[Plan]]'],
+    });
+    assert.deepEqual(f.properties('Plan.md'), { 'file-pilot-links': [], tags: ['keep'] });
+    for (const path of f.writes) {
+        const body = content => content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+        assert.equal(body(f.contents.get(path)), body(before.get(path)));
+    }
+    assert.equal(f.contents.get('Untouched.md'), before.get('Untouched.md'));
+    assert.deepEqual(plan.updates, originalUpdates);
+    assert.deepEqual(f.stateService.getGraphState(), state);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('an empty update plan succeeds without touching notes or graph state', async () => {
+    const f = await createFixture();
+    const state = f.stateService.getGraphState();
+    f.app.fileManager.processFrontMatter = () => assert.fail('Empty plans must not write');
+    f.app.vault.read = () => assert.fail('Empty plans must not read');
+    const result = await f.service.executeGraphUpdatePlan({ updates: [], unchangedNoteCount: 1 });
+    assert.deepEqual(result, { status: 'success', updatedNoteCount: 0, unchangedNoteCount: 1 });
+    assert.deepEqual(f.stateService.getGraphState(), state);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('a failure on the first write attempts to restore that note and stops the remaining writes', async () => {
+    const f = await createFixture({
+        portalContent: '---\nfile-pilot-links: ["[[Old]]"]\n---\n',
+        extraFiles: { 'Plan.md': '---\nfile-pilot-links: ["[[Project]]"]\n---\n' },
+    });
+    const resolution = f.service.resolveGraphSnapshot({ version: 1, nodes: [], relations: {} }, 'all');
+    const plan = await f.service.buildGraphUpdatePlan(resolution, 'all');
+    const before = new Map(f.contents);
+    const error = new Error('First write failed');
+    const attempts = [];
+    const process = f.app.fileManager.processFrontMatter;
+    f.app.fileManager.processFrontMatter = async (note, callback) => {
+        attempts.push(note.path);
+        if (attempts.length === 1) throw error;
+        await process(note, callback);
+    };
+
+    const result = await f.service.executeGraphUpdatePlan(plan);
+
+    assert.deepEqual(result, {
+        status: 'failure', failedNotePath: 'Project.md', error, rollbackFailures: [],
+    });
+    assert.deepEqual(attempts, ['Project.md', 'Project.md']);
+    assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[Old]]']);
+    assert.equal(f.contents.get('Plan.md'), before.get('Plan.md'));
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('a write that modifies a note before throwing rolls back all attempted updates in reverse order', async () => {
+    const f = await createFixture({
+        portalContent: '---\ntitle: Project\n---\n\n# Overview\n',
+        extraFiles: {
+            'Empty.md': '---\nfile-pilot-links: []\n---\n',
+            'Existing.md': '---\nfile-pilot-links: ["[[Old]]", "[[Other]]"]\ntags: [keep]\n---\n\n# Existing\n',
+            'Later.md': '---\nfile-pilot-links: ["[[Old]]"]\n---\n',
+        },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [{ path: 'Project.md' }, { path: 'Empty.md' }, { path: 'Existing.md' }, { path: 'Later.md' }],
+        relations: { 0: [1], 1: [2], 2: [3], 3: [0] },
+    };
+    const plan = await f.service.buildGraphUpdatePlan(f.service.resolveGraphSnapshot(snapshot, 'all'), 'all');
+    const before = new Map(f.contents);
+    const state = f.stateService.getGraphState();
+    const originalUpdates = plan.updates.map(update => ({
+        ...update,
+        previousLinks: update.previousLinks?.slice(),
+        nextLinks: update.nextLinks.slice(),
+    }));
+    const error = new Error('Write failed after modifying the note');
+    const attempts = [];
+    const process = f.app.fileManager.processFrontMatter;
+    f.app.fileManager.processFrontMatter = async (note, callback) => {
+        attempts.push(note.path);
+        await process(note, callback);
+        if (attempts.length === 3) throw error;
+    };
+
+    const result = await f.service.executeGraphUpdatePlan(plan);
+
+    assert.deepEqual(result, {
+        status: 'failure', failedNotePath: 'Existing.md', error, rollbackFailures: [],
+    });
+    assert.deepEqual(attempts, [
+        'Project.md', 'Empty.md', 'Existing.md', 'Existing.md', 'Empty.md', 'Project.md',
+    ]);
+    assert.deepEqual(f.properties('Project.md'), { title: 'Project' });
+    assert.deepEqual(f.properties('Empty.md'), { 'file-pilot-links': [] });
+    assert.deepEqual(f.properties('Existing.md'), { 'file-pilot-links': ['[[Old]]', '[[Other]]'], tags: ['keep'] });
+    assert.equal(f.contents.get('Later.md'), before.get('Later.md'));
+    for (const path of ['Project.md', 'Existing.md']) {
+        const body = content => content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+        assert.equal(body(f.contents.get(path)), body(before.get(path)));
+    }
+    assert.deepEqual(plan.updates, originalUpdates);
+    assert.deepEqual(f.stateService.getGraphState(), state);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('reports every rollback failure and continues restoring remaining notes', async () => {
+    const f = await createFixture({
+        portalContent: '---\nfile-pilot-links: ["[[Old]]"]\n---\n',
+        extraFiles: {
+            'B.md': '---\nfile-pilot-links: ["[[Old]]"]\n---\n',
+            'C.md': '---\nfile-pilot-links: ["[[Old]]"]\n---\n',
+            'D.md': '---\nfile-pilot-links: ["[[Old]]"]\n---\n',
+        },
+    });
+    const plan = await f.service.buildGraphUpdatePlan(
+        f.service.resolveGraphSnapshot({ version: 1, nodes: [], relations: {} }, 'all'), 'all',
+    );
+    const writeError = new Error('Write failed after modification');
+    const rollbackC = new Error('C rollback failed');
+    const rollbackB = new Error('B rollback failed');
+    const attempts = [];
+    const process = f.app.fileManager.processFrontMatter;
+    const state = f.stateService.getGraphState();
+    f.app.fileManager.processFrontMatter = async (note, callback) => {
+        attempts.push(note.path);
+        if (attempts.length === 4) throw rollbackC;
+        if (attempts.length === 5) throw rollbackB;
+        await process(note, callback);
+        if (attempts.length === 3) throw writeError;
+    };
+
+    const result = await f.service.executeGraphUpdatePlan(plan);
+
+    assert.deepEqual(result, {
+        status: 'failure',
+        failedNotePath: 'C.md',
+        error: writeError,
+        rollbackFailures: [
+            { path: 'C.md', error: rollbackC },
+            { path: 'B.md', error: rollbackB },
+        ],
+    });
+    assert.deepEqual(attempts, ['Project.md', 'B.md', 'C.md', 'C.md', 'B.md', 'Project.md']);
+    assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[Old]]']);
+    assert.deepEqual(f.properties('B.md')['file-pilot-links'], []);
+    assert.deepEqual(f.properties('C.md')['file-pilot-links'], []);
+    assert.deepEqual(f.properties('D.md')['file-pilot-links'], ['[[Old]]']);
+    assert.deepEqual(f.stateService.getGraphState(), state);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('independent rollback restores a successfully executed plan without changing the plan or graph state', async () => {
+    const f = await createFixture({
+        portalContent: '---\nfile-pilot-links: ["[[Old]]"]\n---\n',
+        extraFiles: { 'Plan.md': '# Plan\n', 'Empty.md': '---\nfile-pilot-links: []\n---\n' },
+    });
+    const snapshot = {
+        version: 1,
+        nodes: [{ path: 'Project.md' }, { path: 'Plan.md' }, { path: 'Empty.md' }],
+        relations: { 0: [1], 1: [2], 2: [0] },
+    };
+    const plan = await f.service.buildGraphUpdatePlan(f.service.resolveGraphSnapshot(snapshot, 'all'), 'all');
+    const state = f.stateService.getGraphState();
+    const originalUpdates = plan.updates.map(update => ({
+        ...update,
+        previousLinks: update.previousLinks?.slice(),
+        nextLinks: update.nextLinks.slice(),
+    }));
+    assert.deepEqual(await f.service.executeGraphUpdatePlan(plan), {
+        status: 'success', updatedNoteCount: 3, unchangedNoteCount: 0,
+    });
+
+    assert.deepEqual(await f.service.rollbackGraphUpdates(plan.updates), []);
+
+    assert.deepEqual(f.writes, ['Project.md', 'Plan.md', 'Empty.md', 'Empty.md', 'Plan.md', 'Project.md']);
+    assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[Old]]']);
+    assert.equal(Object.hasOwn(f.properties('Plan.md'), 'file-pilot-links'), false);
+    assert.deepEqual(f.properties('Empty.md')['file-pilot-links'], []);
+    assert.deepEqual(plan.updates, originalUpdates);
+    assert.deepEqual(f.stateService.getGraphState(), state);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('an empty rollback performs no writes and reports no failures', async () => {
+    const f = await createFixture();
+    f.app.fileManager.processFrontMatter = () => assert.fail('Empty rollback must not write');
+    assert.deepEqual(await f.service.rollbackGraphUpdates([]), []);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
 test('writes the portal root and direct child relationships, including empty folders', async () => {
     const records = [
         makeFileRecord('report', { path: 'Docs/report.pdf', shadowNotePath: 'ShadowNotes/report.md' }),

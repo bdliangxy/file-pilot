@@ -69,6 +69,24 @@ export interface GraphUpdatePlan {
 	unchangedNoteCount: number;
 }
 
+export interface GraphRollbackFailure {
+	path: string;
+	error: unknown;
+}
+
+export type GraphUpdateExecutionResult =
+	| {
+		status: 'success';
+		updatedNoteCount: number;
+		unchangedNoteCount: number;
+	}
+	| {
+		status: 'failure';
+		failedNotePath: string;
+		error: unknown;
+		rollbackFailures: GraphRollbackFailure[];
+	};
+
 export interface LocationGraphPlan {
 	snapshot: GraphSnapshot;
 	portalPath: string;
@@ -412,6 +430,73 @@ export class FileGraphService {
 		}
 
 		return { updates, unchangedNoteCount };
+	}
+
+	/** Write or remove only the managed link property. */
+	private async writeNoteLinks(
+		note: TFile,
+		links: readonly string[] | undefined,
+	): Promise<void> {
+		await this.app.fileManager.processFrontMatter(
+			note,
+			(frontmatter: Record<string, unknown>) => {
+				if (links === undefined) {
+					delete frontmatter[GRAPH_LINKS_PROPERTY];
+				} else {
+					frontmatter[GRAPH_LINKS_PROPERTY] = [...links];
+				}
+			},
+		);
+	}
+
+	/**
+	 * Restore original managed links in reverse write order.
+	 * Continue restoring the remaining notes even when a restoration fails.
+	 * The calling operation owns the exclusive lock.
+	 */
+	async rollbackGraphUpdates(
+		updates: readonly GraphNoteUpdate[],
+	): Promise<GraphRollbackFailure[]> {
+		const failures: GraphRollbackFailure[] = [];
+		for (const update of [...updates].reverse()) {
+			try {
+				await this.writeNoteLinks(update.note, update.previousLinks);
+			} catch (error) {
+				failures.push({ path: update.note.path, error });
+			}
+		}
+		return failures;
+	}
+
+	/**
+	 * Execute planned note updates sequentially and roll back attempted writes on failure.
+	 * The calling operation owns the exclusive lock and graph state persistence.
+	 */
+	async executeGraphUpdatePlan(
+		plan: GraphUpdatePlan,
+	): Promise<GraphUpdateExecutionResult> {
+		const attemptedUpdates: GraphNoteUpdate[] = [];
+		for (const update of plan.updates) {
+			// A failed write may already have changed the note.
+			attemptedUpdates.push(update);
+			try {
+				await this.writeNoteLinks(update.note, update.nextLinks);
+			} catch (error) {
+				const rollbackFailures = await this.rollbackGraphUpdates(attemptedUpdates);
+				return {
+					status: 'failure',
+					failedNotePath: update.note.path,
+					error,
+					rollbackFailures,
+				};
+			}
+		}
+
+		return {
+			status: 'success',
+			updatedNoteCount: attemptedUpdates.length,
+			unchangedNoteCount: plan.unchangedNoteCount,
+		};
 	}
 
 	/**
