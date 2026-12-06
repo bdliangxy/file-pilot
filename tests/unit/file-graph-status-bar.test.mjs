@@ -129,7 +129,7 @@ async function setup(t, { names = [], activeName = null, graphDirty = false } = 
     ));
     if (activeName !== null) {
         await until(() => leaves.slice(0, 2).every(leaf =>
-            selector(leaf).text === 'Current graph: ' + activeName,
+            selector(leaf).text === 'Current graph: ' + (activeName.toLowerCase() === 'file location' ? 'File Location' : activeName),
         ));
     }
     return { bars, storage, state, leaves, workspace, app, graphService };
@@ -226,8 +226,7 @@ test('saves, overwrites and saves as while refreshing both graph toolbars', asyn
     const [first, second] = leaves;
     button(first.view.containerEl, en.graphSave).click();
     let modal = currentModal(app);
-    const mode = descendants(modal.contentEl, el => el.tag === 'select')[0];
-    assert.equal(mode.options.has('overwrite'), false);
+    assert.equal(descendants(modal.contentEl, el => el.tag === 'select').length, 0);
     inputName(modal, 'Graph A');
     button(modal.contentEl, en.graphSave).click();
     await until(() => !state.isOperationInProgress && app.openModals.size === 0);
@@ -531,9 +530,7 @@ test('saves a complete custom snapshot from the active default graph without ove
     };
     button(leaves[0].view.containerEl, en.graphSave).click();
     const modal = currentModal(app);
-    const select = descendants(modal.contentEl, el => el.tag === 'select')[0];
-    select.value = 'new';
-    select.dispatch('change');
+    assert.equal(descendants(modal.contentEl, el => el.tag === 'select').length, 0);
     inputName(modal, 'Custom');
     button(modal.contentEl, en.graphSave).click();
     await until(() => !state.isOperationInProgress && app.openModals.size === 0);
@@ -542,4 +539,32 @@ test('saves a complete custom snapshot from the active default graph without ove
     assert.deepEqual(await storage.loadGraph('Custom'), full);
     assert.deepEqual(await storage.loadGraph('File Location'), snapshot);
     assert.deepEqual(state.getGraphState(), { activeGraphName: 'Custom', graphDirty: false });
+});
+
+test('default graph warning and menu protection use the reserved name regardless of case', async t => {
+    const { leaves, state, bars, app, graphService } = await setup(t, {
+        names: ['File Location', 'Custom'], activeName: 'FILE LOCATION',
+    });
+    assert.equal(Notice.messages.filter(message => message === en.graphDefaultWarning).length, 2);
+    const list = await openMenu(leaves[0]);
+    const rows = descendants(list, el => el.classes.has('file-pilot-graph-menu-row'));
+    const protectedRow = rows.find(row => byClass(row, 'file-pilot-graph-menu-name').text.endsWith('File Location'));
+    assert.ok(protectedRow);
+    assert.equal(byClass(protectedRow, 'file-pilot-graph-menu-protected').icon, 'lock');
+    assert.equal(descendants(protectedRow, el => el.classes.has('file-pilot-graph-menu-action')).length, 0);
+    assert.equal(byClass(list, 'file-pilot-graph-menu-warning').text, en.graphDefaultWarning);
+    const customRow = rows.find(row => byClass(row, 'file-pilot-graph-menu-name').text === 'Custom');
+    assert.equal(descendants(customRow, el => el.classes.has('file-pilot-graph-menu-action')).length, 2);
+    button(leaves[0].view.containerEl, en.graphSave).click();
+    const modal = currentModal(app);
+    assert.equal(descendants(modal.contentEl, el => el.tag === 'select').length, 0);
+    inputName(modal, 'file location');
+    button(modal.contentEl, en.graphSave).click();
+    await until(() => byClass(modal.contentEl, 'file-pilot-graph-action-feedback').text === en.graphDefaultProtected);
+    assert.equal(graphService.captures, 0);
+    modal.close();
+    await state.setGraphState('Custom', false);
+    bars.refresh();
+    await until(() => selector(leaves[0]).text === 'Current graph: Custom');
+    assert.equal(Notice.messages.filter(message => message === en.graphDefaultWarning).length, 2);
 });

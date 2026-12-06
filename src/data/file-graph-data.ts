@@ -1,5 +1,15 @@
 import { FilePilotError } from '../error';
 
+export interface GraphState {
+	activeGraphName: string | null;
+	graphDirty: boolean;
+}
+
+export const DEFAULT_GRAPH_DATA: GraphState = {
+	activeGraphName: null,
+	graphDirty: false,
+};
+
 export const GRAPH_SNAPSHOT_VERSION = 1;
 export const DEFAULT_GRAPH_NAME = 'File Location';
 

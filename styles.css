@@ -986,12 +986,29 @@ body.file-pilot-hide-shadow-notes .workspace-leaf-content[data-type="file-explor
 	height: 13px;
 }
 
+.file-pilot-graph-menu-protected {
+	display: inline-flex;
+	align-items: center;
+	flex-shrink: 0;
+	padding: 2px;
+}
+
+.file-pilot-graph-menu-protected {
+	color: var(--text-muted);
+	cursor: help;
+}
+
+.file-pilot-graph-menu-protected svg {
+	width: 14px;
+	height: 14px;
+}
+
 /* File graph dropdown menu */
 
 .file-pilot-graph-menu {
 	box-sizing: border-box;
 
-	width: 200px;
+	width: 250px;
 	min-width: min(150px, 100%);
 	max-width: 100%;
 	max-height: min(360px, 60%);
@@ -1017,6 +1034,20 @@ body.file-pilot-hide-shadow-notes .workspace-leaf-content[data-type="file-explor
 	padding: 6px 8px;
 	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
+}
+
+.file-pilot-notice-warning,
+.file-pilot-notice-warning .notice-message {
+	color: var(--text-warning);
+}
+
+.file-pilot-graph-menu-warning {
+	padding: 4px 8px 8px;
+	color: var(--text-warning);
+	font-size: var(--font-ui-smaller);
+	line-height: 1.4;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 .file-pilot-graph-menu-row {
@@ -1076,6 +1107,10 @@ body.file-pilot-hide-shadow-notes .workspace-leaf-content[data-type="file-explor
 	color: var(--text-muted);
 	font-size: var(--font-ui-small);
 	overflow-wrap: anywhere;
+}
+
+.file-pilot-graph-sync-discard-warning {
+	color: var(--text-warning);
 }
 
 .file-pilot-graph-action-feedback.is-error {

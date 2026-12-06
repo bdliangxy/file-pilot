@@ -382,7 +382,7 @@ test('scan, Portal Note and graph feedback are shown in order', async () => {
         status: 'completed',
         scan: result,
         portal: { status: 'success', changed: true },
-        graph: { status: 'applied', changed: false },
+        graph: { status: 'unchanged' },
     });
     await ui.view.onOpen();
     const scanButton = ui.view.rootSetting.controlEl.children[0];
@@ -393,7 +393,7 @@ test('scan, Portal Note and graph feedback are shown in order', async () => {
     assert.deepEqual(Notice.messages, [
         'Imported 1 files and 2 folders',
         'Directory tree updated',
-        'File graph is already up to date',
+        'File Location graph is already up to date.',
     ]);
 
     result = { importedCount: 1, importedFileCount: 0, importedFolderCount: 1 };
@@ -402,7 +402,7 @@ test('scan, Portal Note and graph feedback are shown in order', async () => {
     assert.deepEqual(Notice.messages.slice(3), [
         'Imported 0 files and 1 folders',
         'Directory tree updated',
-        'File graph is already up to date',
+        'File Location graph is already up to date.',
     ]);
 
     result = { importedCount: 0, importedFileCount: 0, importedFolderCount: 0 };
@@ -411,7 +411,7 @@ test('scan, Portal Note and graph feedback are shown in order', async () => {
     assert.deepEqual(Notice.messages.slice(6), [
         'No new files or folders imported',
         'Directory tree updated',
-        'File graph is already up to date',
+        'File Location graph is already up to date.',
     ]);
     assert.equal(Notice.messages.length, 9);
     await ui.view.onClose();
@@ -424,7 +424,7 @@ test('scan feedback reports when the Portal Note tree is unchanged', async () =>
         status: 'completed',
         scan: { importedCount: 0, importedFileCount: 0, importedFolderCount: 0 },
         portal: { status: 'success', changed: false },
-        graph: { status: 'applied', changed: false },
+        graph: { status: 'unchanged' },
     });
 
     await ui.view.onOpen();
@@ -438,7 +438,7 @@ test('scan feedback reports when the Portal Note tree is unchanged', async () =>
     assert.deepEqual(Notice.messages, [
         'No new files or folders imported',
         'Directory tree is already up to date',
-        'File graph is already up to date',
+        'File Location graph is already up to date.',
     ]);
 
     await ui.view.onClose();
@@ -825,7 +825,7 @@ test('reports graph changes and skips graph feedback after a Portal Note failure
         status: 'completed',
         scan: { importedCount: 0, importedFileCount: 0, importedFolderCount: 0 },
         portal: { status: 'success', changed: true },
-        graph: { status: 'applied', changed: true },
+        graph: { status: 'updated' },
     };
     ui.view.filePilot.syncFiles = async () => result;
     await ui.view.onOpen();
@@ -836,7 +836,7 @@ test('reports graph changes and skips graph feedback after a Portal Note failure
     assert.deepEqual(Notice.messages, [
         'No new files or folders imported',
         'Directory tree updated',
-        'File graph updated',
+        'File Location graph has been updated.',
     ]);
 
     result = {
@@ -862,19 +862,19 @@ test('cancelled sync restores the button without reporting completed work', asyn
     const originalText = button.text;
     button.click();
     await flush();
-    assert.deepEqual(Notice.messages, []);
+    assert.deepEqual(Notice.messages, ['Synchronization cancelled']);
     assert.equal(button.disabled, false);
     assert.equal(button.text, originalText);
     await ui.view.onClose();
 });
 
-test('save-only sync does not report working graph changes', async () => {
+test('default snapshot updates report File Location without claiming working graph changes', async () => {
     const ui = setup();
     ui.view.filePilot.syncFiles = async () => ({
         status: 'completed',
         scan: { importedCount: 0, importedFileCount: 0, importedFolderCount: 0 },
         portal: { status: 'success', changed: false },
-        graph: { status: 'saved' },
+        graph: { status: 'updated' },
     });
     await ui.view.onOpen();
     Notice.messages.length = 0;
@@ -883,6 +883,96 @@ test('save-only sync does not report working graph changes', async () => {
     assert.deepEqual(Notice.messages, [
         'No new files or folders imported',
         'Directory tree is already up to date',
+        'File Location graph has been updated.',
     ]);
+    await ui.view.onClose();
+});
+
+test('sync resolver opens a decision dialog and view closure cancels it', async () => {
+    const ui = setup();
+    let received;
+    ui.view.filePilot.syncFiles = async resolver => {
+        received = await resolver('File Location');
+        return { status: 'cancelled' };
+    };
+    await ui.view.onOpen();
+    Notice.messages.length = 0;
+    const button = ui.view.rootSetting.controlEl.children[0];
+    button.click();
+    await flush();
+    const modal = ui.view.syncDecisionModal;
+    assert.ok(modal?.isOpen);
+    assert.equal(button.disabled, true);
+    await ui.view.onClose();
+    await flush();
+    assert.deepEqual(received, { action: 'cancel' });
+    assert.equal(modal.isOpen, false);
+    assert.equal(ui.view.syncDecisionModal, null);
+    assert.equal(ui.view.scanning, false);
+    assert.deepEqual(Notice.messages, []);
+});
+
+test('a decision requested after view closure resolves without opening a modal', async () => {
+    const ui = setup();
+    const gate = deferred();
+    let decision;
+    ui.view.filePilot.syncFiles = async resolver => {
+        await gate.promise;
+        decision = await resolver('File Location');
+        return { status: 'cancelled' };
+    };
+    await ui.view.onOpen();
+    ui.view.rootSetting.controlEl.children[0].click();
+    await ui.view.onClose();
+    gate.resolve();
+    await flush();
+    assert.deepEqual(decision, { action: 'cancel' });
+    assert.equal(ui.view.syncDecisionModal, null);
+    assert.equal(ui.view.scanning, false);
+});
+
+test('sync resolver forwards a validated save-as decision and restores the sync button', async () => {
+    const ui = setup();
+    const validated = [];
+    let received;
+    ui.view.filePilot.fileGraphStorage = {
+        assertGraphNameAvailable: async name => { validated.push(name); },
+    };
+    ui.view.filePilot.syncFiles = async resolver => {
+        received = await resolver('File Location');
+        return {
+            status: 'completed',
+            scan: { importedCount: 0, importedFileCount: 0, importedFolderCount: 0 },
+            portal: { status: 'success', changed: false },
+            graph: { status: 'updated' },
+        };
+    };
+    await ui.view.onOpen();
+    Notice.messages.length = 0;
+    const button = ui.view.rootSetting.controlEl.children[0];
+    button.click();
+    await flush();
+    const modal = ui.view.syncDecisionModal;
+    assert.ok(modal?.isOpen);
+    const input = findTag(modal.contentEl, 'input');
+    input.value = '  Backup  ';
+    input.dispatch('input');
+    function findButton(element) {
+        if (element.tag === 'button' && element.text === 'Continue synchronization') return element;
+        for (const child of element.children) {
+            const found = findButton(child);
+            if (found) return found;
+        }
+        return null;
+    }
+    const confirm = findButton(modal.contentEl);
+    assert.ok(confirm);
+    confirm.click();
+    await flush();
+    assert.deepEqual(validated, ['Backup']);
+    assert.deepEqual(received, { action: 'save-as', name: 'Backup' });
+    assert.equal(ui.view.syncDecisionModal, null);
+    assert.equal(button.disabled, false);
+    assert.equal(Notice.messages.at(-1), 'File Location graph has been updated.');
     await ui.view.onClose();
 });

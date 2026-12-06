@@ -71,7 +71,15 @@ flowchart TD
     Modal -->|"Show graph feedback and enable dragging"| GraphUtils["FileGraphUtils"]
 
     Main -->|"Build shared tree and update Portal Note"| Portal["PortalNoteService"]
-    View["FilePilotView"] -->|"Show graph feedback"| GraphUtils
+    View["FilePilotView"] -->|"Show graph synchronization feedback"| GraphUtils
+    View -->|"Request synchronization with a decision callback"| Main
+    View -->|"Open synchronization decision dialog"| SyncModal["FileGraphSyncModal"]
+    View -->|"Validate custom graph names"| Storage
+    SyncModal -->|"Format validation errors"| GraphUtils
+    ActionModal -->|"Format graph operation errors"| GraphUtils
+    ActionModal -->|"Identify protected default graph"| GraphData
+    Bar -->|"Identify protected default graph"| GraphData
+    State -->|"Define and initialize graph state"| GraphData
 
     Portal -->|"Build PortalTreeNode"| PortalTree["PortalTreeUtils"]
     Graph -->|"Read records, settings and graph state; acquire edit lock and mark graph dirty"| State

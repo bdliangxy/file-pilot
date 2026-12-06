@@ -190,7 +190,7 @@ test('successful scan makes imported records searchable and no-op scans skip reb
 
     assert.equal(first.scan.importedCount, 1);
     assert.deepEqual(first.portal, { status: 'created' });
-    assert.deepEqual(first.graph, { status: 'applied', changed: false });
+    assert.deepEqual(first.graph, { status: 'updated' });
     assert.equal(records.length, 1);
     assert.equal(lookup(plugin, records[0].id).kind, 'found');
     assert.equal(referenceService.resolveFileId(records[0].id)?.path, 'report.pdf');
@@ -289,7 +289,7 @@ test('full sync holds the same lock and tree through Portal Note and graph updat
             status: 'completed',
             scan: { importedCount: 1, importedFileCount: 1, importedFolderCount: 0 },
             portal: { status: 'success', changed: true },
-            graph: { status: 'applied', changed: true },
+            graph: { status: 'updated' },
         });
         assert.deepEqual(calls, ['build', 'create', 'portal', 'graph-build', 'graph-apply']);
         assert.equal(plugin.stateService.activeOperation, null);
@@ -971,7 +971,7 @@ test('sync saves a dirty default working graph as custom before scanning and pre
     const result = await plugin.syncFiles(async () => ({ action: 'save-as', name: 'Backup' }));
     assert.equal(result.status, 'completed');
     assert.equal(result.scan.importedCount, 1);
-    assert.deepEqual(result.graph, { status: 'saved' });
+    assert.deepEqual(result.graph, { status: 'updated' });
     assert.deepEqual(calls, ['capture', 'portal']);
     assert.deepEqual(await plugin.fileGraphStorage.loadGraph('Backup'), snapshot);
     assert.equal(Object.keys((await plugin.fileGraphStorage.loadGraph('File Location')).relations).length, 1);
@@ -990,7 +990,7 @@ test('discard decision applies new default and clears dirty while preserving the
     };
     const result = await plugin.syncFiles(async () => ({ action: 'discard' }));
     assert.equal(result.status, 'completed');
-    assert.deepEqual(result.graph, { status: 'applied', changed: true });
+    assert.deepEqual(result.graph, { status: 'updated' });
     assert.deepEqual(plugin.stateService.getGraphState(), { activeGraphName: 'File Location', graphDirty: false });
     assert.equal(plugin.stateService.activeOperation, null);
 });

@@ -1,5 +1,6 @@
 import { DEFAULT_SETTINGS, type SettingData, MAX_PROJECT_NAME_LENGTH } from './setting-data';
-import { DEFAULT_PLUGIN_DATA, type GraphState, type PluginData } from './plugin-data';
+import { DEFAULT_PLUGIN_DATA, type PluginData } from './plugin-data';
+import { DEFAULT_GRAPH_DATA, type GraphState } from './file-graph-data';
 import { stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import type { FileScope, FileRecord } from '../core/file-interface';
@@ -8,11 +9,13 @@ import ignore from 'ignore';
 // Represents the complete structure stored in Obsidian's data.json.
 interface Data {
 	settingData: SettingData;
+	graphData: GraphState;
 	pluginData: PluginData;
 }
 
 const DEFAULT_DATA: Data = {
 	settingData: DEFAULT_SETTINGS,
+	graphData: DEFAULT_GRAPH_DATA,
 	pluginData: DEFAULT_PLUGIN_DATA,
 };
 
@@ -127,20 +130,34 @@ export class PluginStateService {
 	async load(): Promise<void> {
 		const storedData = await this.dataAdapter.loadData();
 		if (isData(storedData)) {
-			const data = structuredClone(storedData);
+			const stored = structuredClone(storedData);
+			const rawGraph = stored.graphData;
+			// Missing graph state must not reset file records or authorize graph replacement.
+			let graphData: GraphState = { activeGraphName: null, graphDirty: true };
 
-			if (
-				typeof data.pluginData.activeGraphName !== 'string' ||
-				data.pluginData.activeGraphName.trim() === ''
-			) {
-				data.pluginData.activeGraphName = null;
+			if (typeof rawGraph === 'object' && rawGraph !== null && !Array.isArray(rawGraph)) {
+				const activeGraphName =
+					'activeGraphName' in rawGraph &&
+					typeof rawGraph.activeGraphName === 'string' &&
+					rawGraph.activeGraphName.trim() !== ''
+						? rawGraph.activeGraphName
+						: null;
+				const graphDirty =
+					'graphDirty' in rawGraph && typeof rawGraph.graphDirty === 'boolean'
+						? rawGraph.graphDirty
+						: activeGraphName !== null || !('activeGraphName' in rawGraph);
+
+				graphData = { activeGraphName, graphDirty };
 			}
 
-			if (typeof data.pluginData.graphDirty !== 'boolean') {
-				data.pluginData.graphDirty = data.pluginData.activeGraphName !== null;
-			}
-
-			this.data = data;
+			this.data = {
+				settingData: stored.settingData,
+				graphData,
+				pluginData: {
+					version: stored.pluginData.version,
+					fileRecords: stored.pluginData.fileRecords,
+				},
+			};
 			return;
 		}
 
@@ -157,12 +174,11 @@ export class PluginStateService {
 	}
 
 	getActiveGraphName(): string | null {
-		return this.getData().pluginData.activeGraphName;
+		return this.getData().graphData.activeGraphName;
 	}
 
 	getGraphState(): GraphState {
-		const { activeGraphName, graphDirty } = this.getData().pluginData;
-		return { activeGraphName, graphDirty };
+		return { ...this.getData().graphData };
 	}
 
 	async setGraphState(name: string | null, dirty: boolean): Promise<void> {
@@ -170,16 +186,15 @@ export class PluginStateService {
 			const currentData = this.getData();
 
 			if (
-				currentData.pluginData.activeGraphName === name &&
-				currentData.pluginData.graphDirty === dirty
+				currentData.graphData.activeGraphName === name &&
+				currentData.graphData.graphDirty === dirty
 			) {
 				return;
 			}
 
 			const nextData = structuredClone(currentData);
 
-			nextData.pluginData.activeGraphName = name;
-			nextData.pluginData.graphDirty = dirty;
+			nextData.graphData = { activeGraphName: name, graphDirty: dirty };
 
 			await this.save(nextData);
 		});
@@ -188,12 +203,12 @@ export class PluginStateService {
 	async markGraphDirty(): Promise<void> {
 		return this.enqueueRegularMutation(async () => {
 			const currentData = this.getData();
-			if (currentData.pluginData.graphDirty) {
+			if (currentData.graphData.graphDirty) {
 				return;
 			}
 
 			const nextData = structuredClone(currentData);
-			nextData.pluginData.graphDirty = true;
+			nextData.graphData.graphDirty = true;
 
 			await this.save(nextData);
 		});
@@ -464,8 +479,13 @@ export class PluginStateService {
 
 
 	private async save(data: Data): Promise<void> {
-		await this.dataAdapter.saveData(data);
-		this.data = data;
+		const orderedData: Data = {
+			settingData: data.settingData,
+			graphData: data.graphData,
+			pluginData: data.pluginData,
+		};
+		await this.dataAdapter.saveData(orderedData);
+		this.data = orderedData;
 	}
 
 	private getData(): Data {
@@ -500,7 +520,7 @@ export function isValidFileId(id: unknown): id is string {
 }
 
 // Check whether the local data is valid
-function isData(value: unknown): value is Data {
+function isData(value: unknown): value is Omit<Data, 'graphData'> & { graphData?: unknown } {
 	if (value === null || value === undefined) {
 		return false;
 	}

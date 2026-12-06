@@ -2,6 +2,7 @@ import type { FileGraphService } from './file-graph-service';
 import type { FileGraphStorage } from '../data/file-graph-storage';
 import type { PluginStateService } from '../data/plugin-state-service';
 import type { PortalTreeNode } from '../utils/portal-tree-utils';
+import { FilePilotError } from '../error';
 import {
 	DEFAULT_GRAPH_NAME,
 	areGraphRelationsEqual,
@@ -28,8 +29,8 @@ export type LocationGraphSyncPreparation =
 	| { status: 'ready'; shouldApply: boolean };
 
 export type LocationGraphSyncFeedback =
-	| { status: 'applied'; changed: boolean }
-	| { status: 'saved' }
+	| { status: 'updated' }
+	| { status: 'unchanged' }
 	| { status: 'failure'; error: unknown };
 
 /**
@@ -139,22 +140,37 @@ export class FileGraphWorkflowService {
 	): Promise<LocationGraphSyncFeedback> {
 		try {
 			const plan = this.graphService.buildLocationGraph(tree);
+			let snapshotChanged = true;
+
+			try {
+				const saved = await this.storage.loadGraph(DEFAULT_GRAPH_NAME);
+				snapshotChanged = JSON.stringify(saved) !== JSON.stringify(plan.snapshot);
+			} catch (error) {
+				// Regenerate missing or invalid system snapshots after successful preparation.
+				const missing = error instanceof Error && 'code' in error && error.code === 'ENOENT';
+				const invalid = error instanceof FilePilotError && error.code === 'FILE_GRAPH_SNAPSHOT_INVALID';
+				if (!missing && !invalid) {
+					throw error;
+				}
+			}
+
+			if (snapshotChanged) {
+				if (shouldApply) {
+					// Protect the working state before replacing its saved baseline.
+					await this.stateService.markGraphDirty();
+				}
+				await this.storage.saveDefaultGraph(plan.snapshot);
+			}
+
+			let relationsChanged = false;
 			if (shouldApply) {
-				// Protect the working state before replacing its saved baseline.
-				await this.stateService.markGraphDirty();
+				const result = await this.graphService.applyLocationGraph(plan);
+				relationsChanged = result.updatedNoteCount > 0;
+				await this.stateService.setGraphState(DEFAULT_GRAPH_NAME, false);
 			}
 
-			await this.storage.saveDefaultGraph(plan.snapshot);
-
-			if (!shouldApply) {
-				return { status: 'saved' };
-			}
-
-			const result = await this.graphService.applyLocationGraph(plan);
-			await this.stateService.setGraphState(DEFAULT_GRAPH_NAME, false);
 			return {
-				status: 'applied',
-				changed: result.updatedNoteCount > 0,
+				status: snapshotChanged || relationsChanged ? 'updated' : 'unchanged',
 			};
 		} catch (error) {
 			return { status: 'failure', error };

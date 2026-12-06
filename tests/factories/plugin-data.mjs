@@ -21,11 +21,13 @@ export function makePluginData({
 			previousProjectName,
 			hideShadowNotesFlag,
 		},
+		graphData: {
+			activeGraphName,
+			graphDirty,
+		},
 		pluginData: {
 			version,
 			fileRecords: structuredClone(fileRecords),
-			activeGraphName,
-			graphDirty,
 		},
 	};
 }

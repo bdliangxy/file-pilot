@@ -667,15 +667,14 @@ test('preserves FileRecord IDs across persistence and reload', async () => {
     assert.equal(reloaded.savedData.length, 0);
 });
 
-test('loads an older data file without an active graph name while preserving records', async () => {
+test('loads data without graph state conservatively while preserving records', async () => {
     const record = makeFileRecord();
     const stored = makePluginData({ fileRecords: [record], projectName: 'Project' });
-    delete stored.pluginData.activeGraphName;
-    delete stored.pluginData.graphDirty;
+    delete stored.graphData;
     const { service, savedData } = createPluginStateServiceTestContext(PluginStateService, stored);
     await service.load();
 
-    assert.deepEqual(service.getGraphState(), { activeGraphName: null, graphDirty: false });
+    assert.deepEqual(service.getGraphState(), { activeGraphName: null, graphDirty: true });
     assert.deepEqual(service.getFileRecords(), [record]);
     assert.equal(service.getProjectName(), 'Project');
     assert.equal(savedData.length, 0);
@@ -698,7 +697,7 @@ test('normalizes missing or invalid dirty flags without losing existing data', a
     for (const activeGraphName of [null, 'Saved']) {
         for (const graphDirty of [undefined, null, 'false', 0, true, false]) {
             const stored = makePluginData({ fileRecords: [record], activeGraphName, graphDirty });
-            if (graphDirty === undefined) delete stored.pluginData.graphDirty;
+            if (graphDirty === undefined) delete stored.graphData.graphDirty;
             const { service, savedData } = createPluginStateServiceTestContext(PluginStateService, stored);
             await service.load();
             assert.deepEqual(service.getGraphState(), {
@@ -721,9 +720,8 @@ test('persists complete graph states in one write and skips identical updates', 
     await service.setGraphState('Graph A', true);
     await service.setGraphState('Graph A', true);
     assert.equal(adapter.savedData.length, 1);
-    assert.deepEqual(adapter.savedData[0].pluginData, {
-        ...initial.pluginData, activeGraphName: 'Graph A', graphDirty: true,
-    });
+    assert.deepEqual(adapter.savedData[0].graphData, { activeGraphName: 'Graph A', graphDirty: true });
+    assert.deepEqual(adapter.savedData[0].pluginData, initial.pluginData);
     assert.deepEqual(adapter.savedData[0].settingData, initial.settingData);
     const reloaded = new PluginStateService(adapter);
     await reloaded.load();
@@ -755,9 +753,9 @@ test('marks dirty once and preserves the latest name inside the mutation queue',
     ]);
     assert.deepEqual(service.getGraphState(), { activeGraphName: 'New', graphDirty: true });
     assert.equal(savedData.length, 2);
-    assert.equal(savedData[0].pluginData.graphDirty, false);
-    assert.equal(savedData[1].pluginData.activeGraphName, 'New');
-    assert.equal(savedData[1].pluginData.graphDirty, true);
+    assert.equal(savedData[0].graphData.graphDirty, false);
+    assert.equal(savedData[1].graphData.activeGraphName, 'New');
+    assert.equal(savedData[1].graphData.graphDirty, true);
 });
 
 test('preserves both graph state fields when persistence fails and permits retry', async () => {
@@ -789,7 +787,7 @@ test('rejects graph state mutations during clearing and resets both fields', asy
         assert.equal(savedData.length, 0);
         await service.resetAllData();
         assert.deepEqual(service.getGraphState(), { activeGraphName: null, graphDirty: false });
-        assert.equal(savedData.at(-1).pluginData.activeGraphName, null);
-        assert.equal(savedData.at(-1).pluginData.graphDirty, false);
+        assert.equal(savedData.at(-1).graphData.activeGraphName, null);
+        assert.equal(savedData.at(-1).graphData.graphDirty, false);
     });
 });

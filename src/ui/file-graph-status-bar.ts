@@ -2,12 +2,14 @@ import {
 	Component,
 	Notice,
 	setIcon,
+	setTooltip,
 	type App,
 	type WorkspaceLeaf,
 } from 'obsidian';
 
 import type { FileGraphService } from '../core/file-graph-service';
 import type { FileGraphStorage } from '../data/file-graph-storage';
+import { isDefaultGraphName } from '../data/file-graph-data';
 import type { PluginStateService } from '../data/plugin-state-service';
 
 import {
@@ -72,6 +74,12 @@ export class FileGraphStatusBar extends Component {
 		this.createToolbar();
 		this.createMenu();
 		this.refresh();
+
+		const activeName = this.stateService.getActiveGraphName();
+		if (activeName !== null && isDefaultGraphName(activeName)) {
+			const notice = new Notice(t('graphDefaultWarning'), 6000);
+			notice.containerEl.addClass('file-pilot-notice-warning');
+		}
 	}
 
 	private createToolbar(): void {
@@ -224,9 +232,10 @@ export class FileGraphStatusBar extends Component {
 				const activeName =
 					this.stateService.getActiveGraphName();
 
-				this.activeName =
-					activeName !== null &&
-						names.includes(activeName)
+				const defaultActive = activeName !== null && isDefaultGraphName(activeName);
+				this.activeName = defaultActive
+					? names.find(isDefaultGraphName) ?? null
+					: activeName !== null && names.includes(activeName)
 						? activeName
 						: null;
 
@@ -305,6 +314,23 @@ export class FileGraphStatusBar extends Component {
 			// Graph switching will be enabled later.
 			nameButton.disabled = true;
 			nameButton.title = t('graphComingLater');
+
+			if (isDefaultGraphName(name)) {
+				const protectedEl = row.createSpan({
+					cls: 'file-pilot-graph-menu-protected',
+					attr: {
+						tabindex: '0',
+						'aria-label': t('graphDefaultProtected'),
+					},
+				});
+				setIcon(protectedEl, 'lock');
+				setTooltip(protectedEl, t('graphDefaultProtected'));
+				this.menuEl.createDiv({
+					cls: 'file-pilot-graph-menu-warning',
+					text: t('graphDefaultWarning'),
+				});
+				continue;
+			}
 
 			this.createMenuButton(
 				row,
@@ -509,6 +535,10 @@ export class FileGraphStatusBar extends Component {
 		if (!overwrite) {
 			await this.storage.assertGraphNameAvailable(name);
 			return;
+		}
+
+		if (isDefaultGraphName(name)) {
+			throw new FilePilotError('FILE_GRAPH_DEFAULT_PROTECTED');
 		}
 
 		// The active graph may have changed while the save dialog was open.

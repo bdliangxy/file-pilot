@@ -12,7 +12,7 @@ const jiti = createJiti(import.meta.url, {
         ),
     },
 });
-const { showFileGraphFeedback } = await jiti.import('../../src/utils/file-graph-utils.ts');
+const { showFileGraphFeedback, showLocationGraphSyncFeedback } = await jiti.import('../../src/utils/file-graph-utils.ts');
 const { FilePilotError } = await jiti.import('../../src/error.ts');
 const { en } = await jiti.import('../../src/i18n/locales/en.ts');
 const { zh } = await jiti.import('../../src/i18n/locales/zh.ts');
@@ -57,6 +57,29 @@ test('graph feedback handles success, no change and unexpected errors', t => {
             en.fileGraphUpdated, en.fileGraphUnchanged, en.fileGraphUpdateFailed,
         ]);
     } finally {
+        Notice.messages.length = 0;
+    }
+});
+
+test('location synchronization feedback reports localized snapshot updates, no change and failures', t => {
+    const log = t.mock.method(console, 'error', () => {});
+    try {
+        for (const [language, locale] of [['en', en], ['zh', zh]]) {
+            setLanguage(language);
+            Notice.messages.length = 0;
+            showLocationGraphSyncFeedback({ status: 'updated' });
+            showLocationGraphSyncFeedback({ status: 'unchanged' });
+            const error = new FilePilotError('FILE_GRAPH_SNAPSHOT_INVALID');
+            showLocationGraphSyncFeedback({ status: 'failure', error });
+            assert.deepEqual(Notice.messages, [
+                locale.graphDefaultApplied,
+                locale.graphDefaultUnchanged,
+                locale.graphDefaultSyncFailed + '\n' + locale.graphSnapshotInvalid,
+            ]);
+            assert.equal(log.mock.calls.at(-1).arguments[1], error);
+        }
+    } finally {
+        setLanguage('en');
         Notice.messages.length = 0;
     }
 });

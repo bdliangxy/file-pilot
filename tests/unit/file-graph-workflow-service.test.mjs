@@ -37,7 +37,7 @@ async function fixture(t, name = DEFAULT, dirty = false) {
     const adapter = {
         loadData: async () => structuredClone(persisted),
         saveData: async data => {
-            calls.push(['state', data.pluginData.activeGraphName, data.pluginData.graphDirty]);
+            calls.push(['state', data.graphData.activeGraphName, data.graphData.graphDirty]);
             persisted = structuredClone(data);
         },
     };
@@ -75,8 +75,8 @@ async function fixture(t, name = DEFAULT, dirty = false) {
 
 function assertState(f, name, dirty) {
     assert.deepEqual(f.state.getGraphState(), { activeGraphName: name, graphDirty: dirty });
-    assert.equal(f.persisted().pluginData.activeGraphName, name);
-    assert.equal(f.persisted().pluginData.graphDirty, dirty);
+    assert.equal(f.persisted().graphData.activeGraphName, name);
+    assert.equal(f.persisted().graphData.graphDirty, dirty);
 }
 
 test('preparation preserves custom and dirty unbound working graphs without any graph reads', async t => {
@@ -235,8 +235,11 @@ test('location synchronization saves only the default snapshot while preserving 
     for (const [name, dirty] of [['Custom', false], ['Custom', true], [null, true]]) {
         await f.state.setGraphState(name, dirty);
         f.calls.length = 0;
-        assert.deepEqual(await f.service.syncLocationGraph(f.tree, false), { status: 'saved' });
-        assert.deepEqual(f.calls, [['build'], ['saveDefaultGraph', next]]);
+        const changed = name === 'Custom' && !dirty;
+        assert.deepEqual(await f.service.syncLocationGraph(f.tree, false), { status: changed ? 'updated' : 'unchanged' });
+        assert.deepEqual(f.calls, changed
+            ? [['build'], ['loadGraph', DEFAULT], ['saveDefaultGraph', next]]
+            : [['build'], ['loadGraph', DEFAULT]]);
         assertState(f, name, dirty);
         assert.deepEqual(await f.storage.loadGraph(DEFAULT), next);
         assert.deepEqual(await f.storage.loadGraph('Custom'), complete);
@@ -245,14 +248,14 @@ test('location synchronization saves only the default snapshot while preserving 
 
 test('location synchronization marks dirty before saving, applies the same plan and clears dirty last', async t => {
     const f = await fixture(t, null);
-    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'applied', changed: true });
+    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'updated' });
     assert.deepEqual(f.calls, [
-        ['build'], ['state', null, true], ['saveDefaultGraph', next], ['apply'], ['state', DEFAULT, false],
+        ['build'], ['loadGraph', DEFAULT], ['state', null, true], ['saveDefaultGraph', next], ['apply'], ['state', DEFAULT, false],
     ]);
     assertState(f, DEFAULT, false);
     assert.deepEqual(await f.storage.loadGraph(DEFAULT), next);
     f.graph.applyLocationGraph = async () => ({ updatedNoteCount: 0, unchangedNoteCount: 2 });
-    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'applied', changed: false });
+    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'unchanged' });
     assertState(f, DEFAULT, false);
 });
 
@@ -267,7 +270,7 @@ test('build or dirty persistence failure prevents default snapshot replacement a
     f.graph.buildLocationGraph = build;
     f.adapter.saveData = async () => { throw failure; };
     assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'failure', error: failure });
-    assert.deepEqual(f.calls, [['build']]);
+    assert.deepEqual(f.calls, [['build'], ['loadGraph', DEFAULT]]);
     assertState(f, DEFAULT, false);
     assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
 });
@@ -277,7 +280,7 @@ test('default snapshot save failure leaves the active graph dirty and never appl
     const failure = new Error('storage failed');
     f.storage.saveDefaultGraph = async () => { throw failure; };
     assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'failure', error: failure });
-    assert.deepEqual(f.calls, [['build'], ['state', DEFAULT, true]]);
+    assert.deepEqual(f.calls, [['build'], ['loadGraph', DEFAULT], ['state', DEFAULT, true]]);
     assertState(f, DEFAULT, true);
     assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
 });
@@ -293,13 +296,13 @@ test('apply failure or final state persistence failure leaves the new baseline a
     f.graph.applyLocationGraph = apply;
     const saveData = f.adapter.saveData;
     f.adapter.saveData = async data => {
-        if (!data.pluginData.graphDirty) throw failure;
+        if (!data.graphData.graphDirty) throw failure;
         return saveData(data);
     };
     await f.state.setGraphState(DEFAULT, true);
     f.calls.length = 0;
     assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'failure', error: failure });
-    assert.deepEqual(f.calls, [['build'], ['saveDefaultGraph', next], ['apply']]);
+    assert.deepEqual(f.calls, [['build'], ['loadGraph', DEFAULT], ['apply']]);
     assertState(f, DEFAULT, true);
     assert.deepEqual(await f.storage.loadGraph(DEFAULT), next);
 });
@@ -309,7 +312,48 @@ test('save-only failure preserves the active custom state without dirty marking 
     const failure = new Error('storage failed');
     f.storage.saveDefaultGraph = async () => { throw failure; };
     assert.deepEqual(await f.service.syncLocationGraph(f.tree, false), { status: 'failure', error: failure });
-    assert.deepEqual(f.calls, [['build']]);
+    assert.deepEqual(f.calls, [['build'], ['loadGraph', DEFAULT]]);
     assertState(f, 'Custom', false);
     assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+});
+
+test('unchanged snapshot still applies approved working relations without rewriting JSON', async t => {
+    const f = await fixture(t, DEFAULT, true);
+    await f.storage.saveDefaultGraph(next);
+    f.calls.length = 0;
+    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'updated' });
+    assert.deepEqual(f.calls, [['build'], ['loadGraph', DEFAULT], ['apply'], ['state', DEFAULT, false]]);
+    assertState(f, DEFAULT, false);
+});
+
+test('missing and corrupt default snapshots are regenerated after successful preparation', async t => {
+    const f = await fixture(t, 'Custom', true);
+    const file = join(f.directory, DEFAULT + '.json');
+    for (const corrupt of [false, true]) {
+        if (corrupt) await writeFile(file, '{invalid');
+        else await rm(file);
+        assert.deepEqual(await f.service.prepareLocationGraphSync(), { status: 'ready', shouldApply: false });
+        f.calls.length = 0;
+        assert.deepEqual(await f.service.syncLocationGraph(f.tree, false), { status: 'updated' });
+        assert.deepEqual(f.calls, [['build'], ['loadGraph', DEFAULT], ['saveDefaultGraph', next]]);
+        assert.deepEqual(await f.storage.loadGraph(DEFAULT), next);
+        assertState(f, 'Custom', true);
+    }
+});
+
+test('unexpected snapshot read error prevents writing or applying the default graph', async t => {
+    const f = await fixture(t);
+    const error = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    f.storage.loadGraph = async () => { throw error; };
+    assert.deepEqual(await f.service.syncLocationGraph(f.tree, true), { status: 'failure', error });
+    assert.deepEqual(f.calls, [['build']]);
+    assertState(f, DEFAULT, false);
+});
+
+test('snapshot path changes are persisted even when managed node relationships match', async t => {
+    const f = await fixture(t, 'Custom');
+    f.plan.snapshot = { ...old, nodes: [old.nodes[0], { ...old.nodes[1], path: 'Moved.md' }] };
+    assert.deepEqual(await f.service.syncLocationGraph(f.tree, false), { status: 'updated' });
+    assert.deepEqual(await f.storage.loadGraph(DEFAULT), f.plan.snapshot);
+    assertState(f, 'Custom', false);
 });

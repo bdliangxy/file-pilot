@@ -1,4 +1,5 @@
 import type { FileRecord } from '../core/file-interface';
+import type { LocationGraphSyncFeedback } from '../core/file-graph-workflow-service';
 import type { PortalTreeNode } from './portal-tree-utils';
 import { FilePilotError } from '../error';
 import { Notice } from 'obsidian';
@@ -205,4 +206,55 @@ export function showFileGraphFeedback(
 	}
 
 	new Notice(`${message}\n${error.message}`);
+}
+
+/** Format graph management errors consistently across dialogs and synchronization. */
+export function getGraphOperationErrorMessage(error: unknown): string {
+	if (error instanceof FilePilotError) {
+		switch (error.code) {
+			case 'CLEAR_IN_PROGRESS':
+				return t('clearInProgress');
+			case 'PLUGIN_OPERATION_IN_PROGRESS':
+				return t('pluginOperationInProgress');
+			case 'FILE_GRAPH_NAME_INVALID':
+				return t('graphNameInvalid');
+			case 'FILE_GRAPH_NAME_EXISTS':
+				return t('graphNameExists');
+			case 'FILE_GRAPH_DEFAULT_PROTECTED':
+				return t('graphDefaultProtected');
+			case 'FILE_GRAPH_SNAPSHOT_INVALID':
+				return t('graphSnapshotInvalid');
+			case 'FILE_GRAPH_RECORD_MISSING':
+				return t('fileGraphRecordMissing');
+			case 'SHADOW_NOTE_NOT_FOUND':
+				return t('fileGraphShadowNoteNotFound');
+			case 'PORTAL_NOTE_NOT_FOUND':
+				return t('fileGraphPortalNoteNotFound');
+			case 'PORTAL_NOTE_PATH_OCCUPIED':
+				return t('fileGraphPortalNotePathOccupied');
+			case 'FILE_GRAPH_FRONTMATTER_INVALID':
+				return `${t('fileGraphFrontmatterInvalid')}\n${error.message}`;
+		}
+	}
+
+	return t('graphOperationFailed', {
+		error: error instanceof Error ? error.message : String(error),
+	});
+}
+
+export function showLocationGraphSyncFeedback(
+	feedback: LocationGraphSyncFeedback,
+): void {
+	switch (feedback.status) {
+		case 'updated':
+			new Notice(t('graphDefaultApplied'));
+			break;
+		case 'unchanged':
+			new Notice(t('graphDefaultUnchanged'));
+			break;
+		case 'failure':
+			console.error('Default graph synchronization failed:', feedback.error);
+			new Notice(`${t('graphDefaultSyncFailed')}\n${getGraphOperationErrorMessage(feedback.error)}`);
+			break;
+	}
 }

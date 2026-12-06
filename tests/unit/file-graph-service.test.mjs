@@ -515,7 +515,7 @@ test('holds the edit lock through Frontmatter persistence and releases it on fai
     const started = new Promise(resolve => { markStarted = resolve; });
     f.app.fileManager.processFrontMatter = async () => {
         assert.equal(f.dataWrites.length, 1);
-        assert.equal(f.dataWrites[0].pluginData.graphDirty, true);
+        assert.equal(f.dataWrites[0].graphData.graphDirty, true);
         markStarted();
         await pending;
         throw failure;
@@ -719,7 +719,7 @@ test('marks additions and removals dirty before writing, but leaves no-op edits 
     f.app.fileManager.processFrontMatter = async (file, callback) => {
         assert.equal(f.stateService.activeOperation, 'edit');
         assert.equal(f.stateService.getGraphState().graphDirty, true);
-        assert.equal(f.dataWrites.at(-1).pluginData.graphDirty, true);
+        assert.equal(f.dataWrites.at(-1).graphData.graphDirty, true);
         return process(file, callback);
     };
     assert.equal(await f.service.setNodeConnection(source, target, false), false);

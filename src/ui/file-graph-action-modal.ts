@@ -6,7 +6,8 @@ import {
 } from 'obsidian';
 
 import { t } from '../i18n';
-import { FilePilotError } from '../error';
+import { isDefaultGraphName } from '../data/file-graph-data';
+import { getGraphOperationErrorMessage } from '../utils/file-graph-utils';
 
 export type GraphAction =
 	| {
@@ -57,13 +58,20 @@ export class FileGraphActionModal extends Modal {
 			? ''
 			: action.name;
 
-		let overwrite =
+		const canOverwrite =
 			action.kind === 'save' &&
-			action.activeName !== null;
+			action.activeName !== null &&
+			!isDefaultGraphName(action.activeName);
+		let overwrite = canOverwrite;
 
 		if (action.kind === 'save') {
-			const modeSetting = new Setting(fields)
-				.setName(t('graphSaveMode'));
+			if (action.activeName !== null && isDefaultGraphName(action.activeName)) {
+				fields.createEl('p', { text: t('graphDefaultSaveAsOnly') });
+			}
+
+			const modeSetting = canOverwrite
+				? new Setting(fields).setName(t('graphSaveMode'))
+				: null;
 
 			const nameSetting = new Setting(fields)
 				.setName(t('graphName'))
@@ -75,7 +83,7 @@ export class FileGraphActionModal extends Modal {
 
 			nameSetting.settingEl.hidden = overwrite;
 
-			modeSetting.addDropdown(dropdown => {
+			modeSetting?.addDropdown(dropdown => {
 				if (action.activeName !== null) {
 					dropdown.addOption(
 						'overwrite',
@@ -193,37 +201,13 @@ export class FileGraphActionModal extends Modal {
 			if (!this.closed) {
 				feedbackEl.addClass('is-error');
 				feedbackEl.setText(
-					this.getErrorMessage(error),
+					getGraphOperationErrorMessage(error),
 				);
 			}
 		} finally {
 			this.busy = false;
 			fields.disabled = false;
 		}
-	}
-
-	private getErrorMessage(error: unknown): string {
-		if (error instanceof FilePilotError) {
-			switch (error.code) {
-				case 'CLEAR_IN_PROGRESS':
-					return t('clearInProgress');
-
-				case 'PLUGIN_OPERATION_IN_PROGRESS':
-					return t('pluginOperationInProgress');
-
-				case 'FILE_GRAPH_NAME_INVALID':
-					return t('graphNameInvalid');
-
-				case 'FILE_GRAPH_NAME_EXISTS':
-					return t('graphNameExists');
-			}
-		}
-
-		return t('graphOperationFailed', {
-			error: error instanceof Error
-				? error.message
-				: String(error),
-		});
 	}
 
 	close(): void {

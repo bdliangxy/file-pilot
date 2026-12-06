@@ -41,7 +41,12 @@ import { notifyFileActionError } from './file-action-error-notifier';
 
 import { showPortalNoteFeedback } from '../utils/portal-note-utils';
 
-import { showFileGraphFeedback } from '../utils/file-graph-utils';
+import {
+	getGraphOperationErrorMessage,
+	showLocationGraphSyncFeedback,
+} from '../utils/file-graph-utils';
+import type { GraphSyncDecision } from '../core/file-graph-workflow-service';
+import { FileGraphSyncModal } from './file-graph-sync-modal';
 
 export const VIEW_TYPE = 'file-pilot-view';
 interface FileItemState {
@@ -65,6 +70,8 @@ interface FileItemState {
 export class FilePilotView extends ItemView {
 	navigation = false;// Keep this view as a fixed panel rather than a navigable document view.
 	private scanning = false;
+	private syncDecisionModal: FileGraphSyncModal | null = null;
+	private viewOpen = false;
 	private rootSetting: Setting | null = null;
 
 	private fileCountEl: HTMLDivElement | null = null;
@@ -133,6 +140,7 @@ export class FilePilotView extends ItemView {
 	}
 
 	async onOpen(): Promise<void> {
+		this.viewOpen = true;
 		const { contentEl } = this;
 		contentEl.empty();
 		contentEl.addClass('file-pilot-view-content');
@@ -191,8 +199,13 @@ export class FilePilotView extends ItemView {
 					button.setButtonText(t('scanning'));
 
 					try {
-						const result = await this.filePilot.syncFiles();
+						const result = await this.filePilot.syncFiles(
+							name => this.requestGraphSyncDecision(name),
+						);
 						if (result.status === 'cancelled') {
+							if (this.viewOpen) {
+								new Notice(t('graphSyncCancelled'));
+							}
 							return;
 						}
 						const { scan, portal, graph } = result;
@@ -214,10 +227,8 @@ export class FilePilotView extends ItemView {
 							showPortalNoteFeedback(portal);
 						}
 
-						if (graph.status === 'applied') {
-							showFileGraphFeedback({ status: 'success', changed: graph.changed });
-						} else if (graph.status === 'failure') {
-							showFileGraphFeedback(graph);
+						if (graph.status !== 'skipped') {
+							showLocationGraphSyncFeedback(graph);
 						}
 					} catch (error) {
 						if (error instanceof FilePilotError) {
@@ -233,11 +244,19 @@ export class FilePilotView extends ItemView {
 								case 'CLEAR_IN_PROGRESS':
 									new Notice(t('clearInProgress'));
 									return;
+
+								case 'FILE_GRAPH_SNAPSHOT_INVALID':
+								case 'FILE_GRAPH_FRONTMATTER_INVALID':
+								case 'FILE_GRAPH_NAME_INVALID':
+								case 'FILE_GRAPH_NAME_EXISTS':
+								case 'FILE_GRAPH_DEFAULT_PROTECTED':
+									new Notice(getGraphOperationErrorMessage(error));
+									return;
 							}
 						}
 
 						console.error('File Pilot scan failed:', error);
-						new Notice(t('scanFailed'));
+						new Notice(t('graphSyncStartFailed') + ': ' + (error instanceof Error ? error.message : String(error)));
 					} finally {
 						this.scanning = false;
 						button.setDisabled(false);
@@ -337,7 +356,38 @@ export class FilePilotView extends ItemView {
 		this.refreshFileList();
 	}
 
+	private requestGraphSyncDecision(name: string | null): Promise<GraphSyncDecision> {
+		if (!this.viewOpen) {
+			return Promise.resolve({ action: 'cancel' });
+		}
+
+		return new Promise((resolve, reject) => {
+			const modal = new FileGraphSyncModal(
+				this.app,
+				name,
+				target => this.filePilot.fileGraphStorage.assertGraphNameAvailable(target),
+				decision => {
+					if (this.syncDecisionModal === modal) {
+						this.syncDecisionModal = null;
+					}
+					resolve(decision);
+				},
+			);
+			this.syncDecisionModal = modal;
+			try {
+				modal.open();
+			} catch (error) {
+				this.syncDecisionModal = null;
+				reject(error instanceof Error ? error : new Error(String(error)));
+				modal.close();
+			}
+		});
+	}
+
 	async onClose(): Promise<void> {
+		this.viewOpen = false;
+		this.syncDecisionModal?.close();
+		this.syncDecisionModal = null;
 		this.contentEl.ownerDocument.removeEventListener(
 			'pointerdown',
 			this.handleSummaryOutsidePointerDown,

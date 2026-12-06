@@ -80,7 +80,9 @@ export class FakeElement {
 export class Notice {
     static messages = [];
 
-    constructor(message) {
+    constructor(message, duration) {
+        this.duration = duration;
+        this.containerEl = new FakeElement();
         this.message = message;
         Notice.messages.push(message);
     }
