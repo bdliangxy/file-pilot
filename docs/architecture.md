@@ -43,6 +43,8 @@ flowchart TD
 
 ## File Graph
 
+PluginStateService provides FileRecord identity lookup. FileGraphService owns scope-aware node matching and shares node identity collection with graph capture. Full snapshot resolution is not yet connected.
+
 ```mermaid
 flowchart TD
     Main["FilePilotPlugin"] -->|"Initialize graph service"| Graph["FileGraphService"]

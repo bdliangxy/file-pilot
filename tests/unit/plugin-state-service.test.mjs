@@ -164,6 +164,47 @@ test('getFileRecords returns an isolated snapshot without saving', async () => {
 	assert.equal(savedData.length, 0);
 });
 
+test('getFileRecordIndex uses exact case-sensitive IDs and returns isolated records', async () => {
+    const records = [
+        makeFileRecord('Ab7Xc9Km2LdQ', { path: 'docs/a.pdf', shadowNotePath: 'ShadowNotes/a.md' }),
+        makeFileRecord('ab7Xc9Km2LdQ', { path: 'docs/b.pdf', shadowNotePath: 'ShadowNotes/b.md' }),
+    ];
+    const { service, savedData } = createPluginStateServiceTestContext(
+        PluginStateService, makePluginData({ fileRecords: records }),
+    );
+    await service.load();
+
+    const index = service.getFileRecordIndex();
+    assert.deepEqual(index, new Map(records.map(record => [record.id, record])));
+    assert.equal(index.get('AB7Xc9Km2LdQ'), undefined);
+
+    index.get(records[0].id).shadowNotePath = 'Changed.md';
+    index.delete(records[1].id);
+    assert.deepEqual(service.getFileRecords(), records);
+    assert.deepEqual(service.getFileRecordIndex(), new Map(records.map(record => [record.id, record])));
+    assert.equal(savedData.length, 0);
+});
+
+test('getFileRecordIndex reflects additions and removals without changing earlier snapshots', async () => {
+    const record = makeFileRecord();
+    const { service, savedData } = createPluginStateServiceTestContext(
+        PluginStateService, makePluginData({ fileRecords: [] }),
+    );
+    await service.load();
+
+    const empty = service.getFileRecordIndex();
+    assert.equal(empty.size, 0);
+    await service.addFileRecords([record]);
+    const populated = service.getFileRecordIndex();
+    assert.deepEqual(populated.get(record.id), record);
+    assert.equal(empty.size, 0);
+
+    await service.removeFileRecord(record.id);
+    assert.equal(service.getFileRecordIndex().size, 0);
+    assert.deepEqual(populated.get(record.id), record);
+    assert.equal(savedData.length, 2);
+});
+
 test('adds records and persists the updated state', async () => {
 	const { service, savedData } = createPluginStateServiceTestContext(PluginStateService,);
 

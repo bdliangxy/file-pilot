@@ -23,6 +23,20 @@ import {
 
 const GRAPH_LINKS_PROPERTY = 'file-pilot-links';
 
+interface GraphNodeContext {
+	notes: TFile[];
+	identities: Map<string, GraphNodeIdentity>;
+}
+
+type GraphNodeResolution =
+	| {
+		status: 'resolved';
+		note: TFile;
+	}
+	| {
+		status: 'missing';
+	};
+
 export interface LocationGraphPlan {
 	snapshot: GraphSnapshot;
 	portalPath: string;
@@ -88,11 +102,9 @@ export class FileGraphService {
 	}
 
 	/**
-	 * Capture File Pilot relationships within the requested graph scope.
-	 * Only nodes participating in captured relationships are stored.
-	 * The calling operation owns the exclusive lock.
+	 * Collect existing Markdown notes and their identities within the requested scope.
 	 */
-	async captureGraph(scope: GraphScope): Promise<GraphSnapshot> {
+	private getGraphNodeContext(scope: GraphScope): GraphNodeContext {
 		const locationIdentities = this.getLocationNodeIdentities();
 		const notes = scope === 'location'
 			? Array.from(locationIdentities.keys())
@@ -110,6 +122,47 @@ export class FileGraphService {
 				locationIdentities.get(note.path) ?? { path: note.path },
 			);
 		}
+
+		return { notes, identities };
+	}
+
+	/**
+	 * Resolve a snapshot node without falling back to path when its ID is missing.
+	 */
+	private resolveGraphNode(
+		identity: GraphNodeIdentity,
+		context: GraphNodeContext,
+		fileRecordIndex: ReadonlyMap<string, FileRecord>,
+	): GraphNodeResolution {
+		let path = identity.path;
+
+		if (identity.fileId !== undefined) {
+			const record = fileRecordIndex.get(identity.fileId);
+			if (record === undefined) {
+				return { status: 'missing' };
+			}
+
+			path = record.shadowNotePath;
+		}
+
+		if (!context.identities.has(path)) {
+			return { status: 'missing' };
+		}
+
+		const note = this.app.vault.getFileByPath(path);
+
+		return note !== null && note.extension === 'md'
+			? { status: 'resolved', note }
+			: { status: 'missing' };
+	}
+
+	/**
+	 * Capture File Pilot relationships within the requested graph scope.
+	 * Only nodes participating in captured relationships are stored.
+	 * The calling operation owns the exclusive lock.
+	 */
+	async captureGraph(scope: GraphScope): Promise<GraphSnapshot> {
+		const { notes, identities } = this.getGraphNodeContext(scope);
 
 		// Temporarily stores notes with outgoing links and their original file-pilot-links.
 		const sourceLinks: {

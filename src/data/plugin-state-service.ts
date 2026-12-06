@@ -173,6 +173,12 @@ export class PluginStateService {
 		);
 	}
 
+	getFileRecordIndex(): Map<string, FileRecord> {
+		return new Map(
+			this.getFileRecords().map(record => [record.id, record]),
+		);
+	}
+
 	getActiveGraphName(): string | null {
 		return this.getData().graphData.activeGraphName;
 	}

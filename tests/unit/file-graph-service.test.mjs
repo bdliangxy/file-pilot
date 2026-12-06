@@ -141,6 +141,112 @@ async function createFixture({
     return { app, service, tree, contents, entries, writes, linkCalls, properties, stateService, adapter, dataWrites };
 }
 
+// The single-node resolver is private until full snapshot resolution is implemented.
+test('graph node context includes only existing Markdown notes within its scope', async () => {
+    const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/report.md' });
+    const missing = makeFileRecord('File00000002', { path: 'missing.pdf', shadowNotePath: 'ShadowNotes/missing.md' });
+    const nonMarkdown = makeFileRecord('File00000003', { path: 'image.png', shadowNotePath: 'ShadowNotes/image.png' });
+    const f = await createFixture({
+        records: [record, missing, nonMarkdown],
+        missingPaths: [missing.shadowNotePath],
+        extraFiles: {
+            'Plan.md': '---\nfile-id: "File00000001"\n---\n',
+            'Image.png': '',
+        },
+    });
+
+    const location = f.service.getGraphNodeContext('location');
+    assert.deepEqual(new Set(location.notes.map(note => note.path)), new Set(['Project.md', record.shadowNotePath]));
+    assert.deepEqual(location.identities, new Map([
+        ['Project.md', { path: 'Project.md' }],
+        [record.shadowNotePath, { path: record.shadowNotePath, fileId: record.id }],
+    ]));
+
+    const all = f.service.getGraphNodeContext('all');
+    assert.deepEqual(new Set(all.notes.map(note => note.path)), new Set(['Project.md', record.shadowNotePath, 'Plan.md']));
+    assert.deepEqual(all.identities, new Map([
+        ...location.identities,
+        ['Plan.md', { path: 'Plan.md' }],
+    ]));
+});
+
+test('resolves a Shadow Note by FileRecord ID and current path rather than its saved path', async () => {
+    const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/renamed.md' });
+    const f = await createFixture({
+        records: [record],
+        extraFiles: { 'ShadowNotes/old.md': 'Unrelated note.' },
+    });
+    const index = f.stateService.getFileRecordIndex();
+    const identity = { path: 'ShadowNotes/old.md', fileId: record.id };
+
+    for (const scope of ['location', 'all']) {
+        const context = f.service.getGraphNodeContext(scope);
+        assert.deepEqual(f.service.resolveGraphNode(identity, context, index), {
+            status: 'resolved',
+            note: f.entries.get(record.shadowNotePath),
+        });
+    }
+});
+
+test('does not fall back to the saved path or a claimed file-id when a FileRecord is missing', async () => {
+    const record = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/report.md' });
+    const f = await createFixture({
+        records: [record],
+        extraFiles: { 'Plan.md': '---\nfile-id: "File00000002"\n---\n' },
+    });
+    const context = f.service.getGraphNodeContext('all');
+    const index = f.stateService.getFileRecordIndex();
+
+    for (const identity of [
+        { path: record.shadowNotePath, fileId: 'File00000002' },
+        { path: record.shadowNotePath, fileId: 'file00000001' },
+        { path: 'Plan.md', fileId: 'File00000002' },
+    ]) {
+        assert.deepEqual(f.service.resolveGraphNode(identity, context, index), { status: 'missing' });
+    }
+});
+
+test('reports missing or non-Markdown Shadow Notes even when their FileRecords exist', async () => {
+    const missing = makeFileRecord('File00000001', { shadowNotePath: 'ShadowNotes/missing.md' });
+    const nonMarkdown = makeFileRecord('File00000002', { path: 'image.png', shadowNotePath: 'ShadowNotes/image.png' });
+    const f = await createFixture({ records: [missing, nonMarkdown], missingPaths: [missing.shadowNotePath] });
+    const index = f.stateService.getFileRecordIndex();
+
+    for (const scope of ['location', 'all']) {
+        const context = f.service.getGraphNodeContext(scope);
+        for (const record of [missing, nonMarkdown]) {
+            assert.deepEqual(f.service.resolveGraphNode({
+                path: record.shadowNotePath, fileId: record.id,
+            }, context, index), { status: 'missing' });
+        }
+    }
+});
+
+test('resolves path-only nodes within scope without reading or changing note contents or graph state', async () => {
+    const f = await createFixture({ extraFiles: { 'Plan.md': '# Plan', 'Image.png': '' } });
+    const originalContents = new Map(f.contents);
+    const originalState = f.stateService.getGraphState();
+    const index = f.stateService.getFileRecordIndex();
+    f.app.vault.read = () => assert.fail('Identity resolution must not read note contents');
+
+    for (const scope of ['location', 'all']) {
+        const context = f.service.getGraphNodeContext(scope);
+        const resolve = path => f.service.resolveGraphNode({ path }, context, index);
+        assert.deepEqual(resolve('Project.md'), { status: 'resolved', note: f.entries.get('Project.md') });
+        assert.deepEqual(resolve('Plan.md'), scope === 'all'
+            ? { status: 'resolved', note: f.entries.get('Plan.md') }
+            : { status: 'missing' });
+        assert.deepEqual(resolve('plan.md'), { status: 'missing' });
+        assert.deepEqual(resolve('Deleted.md'), { status: 'missing' });
+        assert.deepEqual(resolve('Image.png'), { status: 'missing' });
+    }
+
+    assert.deepEqual(f.contents, originalContents);
+    assert.deepEqual(f.stateService.getGraphState(), originalState);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
 test('writes the portal root and direct child relationships, including empty folders', async () => {
     const records = [
         makeFileRecord('report', { path: 'Docs/report.pdf', shadowNotePath: 'ShadowNotes/report.md' }),
