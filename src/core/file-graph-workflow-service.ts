@@ -10,6 +10,7 @@ import type { PortalTreeNode } from '../utils/portal-tree-utils';
 import { FilePilotError } from '../error';
 import {
 	DEFAULT_GRAPH_NAME,
+	GRAPH_SNAPSHOT_VERSION,
 	areGraphRelationsEqual,
 	getGraphScope,
 	isDefaultGraphName,
@@ -102,6 +103,41 @@ export type GraphSwitchResult = GraphSwitchContext & (
 	}
 	| {
 		status: 'failure';
+		stage: 'apply';
+		snapshot: GraphSnapshot;
+		application: Extract<GraphApplyResult, { status: 'failure' }>;
+	}
+);
+
+export type GraphCreateMode = 'empty' | 'inherit';
+
+interface GraphCreateContext {
+	sourceName: string | null;
+	mode: GraphCreateMode;
+	finalState: GraphState;
+}
+
+export type GraphCreateResult = GraphCreateContext & (
+	| Exclude<GraphTransitionPreparation, { status: 'ready' }>
+	| {
+		status: 'success';
+		mode: 'inherit';
+	}
+	| {
+		status: 'success';
+		mode: 'empty';
+		snapshot: GraphSnapshot;
+		application: Extract<GraphApplyResult, { status: 'success' }>;
+	}
+	| {
+		status: 'failure';
+		mode: 'inherit';
+		stage: 'state';
+		error: unknown;
+	}
+	| {
+		status: 'failure';
+		mode: 'empty';
 		stage: 'apply';
 		snapshot: GraphSnapshot;
 		application: Extract<GraphApplyResult, { status: 'failure' }>;
@@ -517,6 +553,87 @@ export class FileGraphWorkflowService {
 		return {
 			...getContext(),
 			status: partial ? 'partial' : 'success',
+			snapshot,
+			application,
+		};
+	}
+
+	/**
+	 * Create an unbound working graph with empty or inherited relationships.
+	 * The caller owns the exclusive operation lock.
+	 */
+	async createGraph(
+		mode: GraphCreateMode,
+		resolveChanges?: GraphTransitionDecisionResolver,
+	): Promise<GraphCreateResult> {
+		const sourceName = this.stateService.getActiveGraphName();
+
+		const getContext = (): GraphCreateContext => ({
+			sourceName,
+			mode,
+			finalState: this.stateService.getGraphState(),
+		});
+
+		const preparation = await this.prepareGraphTransition(
+			mode === 'empty' ? 'create-empty' : 'create-inherit',
+			resolveChanges,
+		);
+
+		if (preparation.status !== 'ready') {
+			return {
+				...getContext(),
+				...preparation,
+			};
+		}
+
+		if (mode === 'inherit') {
+			try {
+				await this.stateService.setGraphState(null, true);
+			} catch (error) {
+				return {
+					...getContext(),
+					mode,
+					status: 'failure',
+					stage: 'state',
+					error,
+				};
+			}
+
+			return {
+				...getContext(),
+				mode,
+				status: 'success',
+			};
+		}
+
+		const snapshot: GraphSnapshot = {
+			version: GRAPH_SNAPSHOT_VERSION,
+			nodes: [],
+			relations: {},
+		};
+
+		const application = await this.applyGraphSnapshot(
+			snapshot,
+			'all',
+			'all',
+			null,
+		);
+
+		if (application.status === 'failure') {
+			return {
+				...getContext(),
+				mode,
+				status: 'failure',
+				stage: 'apply',
+				snapshot,
+				application,
+			};
+		}
+
+		return {
+			...getContext(),
+			mode,
+			status: 'success',
 			snapshot,
 			application,
 		};

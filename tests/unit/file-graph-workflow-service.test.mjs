@@ -1287,6 +1287,277 @@ test('switch forwards final state commit failure after application rolls back th
     assert.equal(f.state.activeOperation, null);
 });
 
+function createGraph(f, mode, resolveChanges) {
+    return f.state.runExclusive('create', () => f.service.createGraph(mode, resolveChanges));
+}
+
+async function emptyCreationFixture(t, name = DEFAULT, dirty = false) {
+    const f = await applicationFixture(t, name, dirty);
+    Object.assign(f.resolution, {
+        resolvedNodes: new Map(), restorableRelations: [], snapshotNodeCount: 0,
+        totalRelationCount: 0, extraNotePaths: ['Project.md', 'A.md', 'Extra.md'],
+    });
+    f.updatePlan.updates[0].previousLinks = ['[[Project]]'];
+    f.updatePlan.updates[0].nextLinks = [];
+    return f;
+}
+
+test('empty creation clears managed relationships through full Vault application and leaves an unsaved graph', async t => {
+    for (const name of [DEFAULT, 'Custom']) {
+        const f = await emptyCreationFixture(t, name);
+        const execute = f.graph.executeGraphUpdatePlan;
+        f.graph.executeGraphUpdatePlan = async plan => {
+            assertState(f, name, true);
+            assert.equal(f.state.activeOperation, 'create');
+            return execute(plan);
+        };
+        const result = await createGraph(f, 'empty', async () => assert.fail('Clean graph needs no decision'));
+        assert.deepEqual(result, {
+            sourceName: name, mode: 'empty', finalState: { activeGraphName: null, graphDirty: true },
+            status: 'success', snapshot: empty,
+            application: { status: 'success', resolution: f.resolution, updatedNoteCount: 1, unchangedNoteCount: 2 },
+        });
+        assert.deepEqual(f.calls, [
+            ['loadGraph', name], ['capture', name === DEFAULT ? 'location' : 'all'],
+            ['resolve', empty, 'all'], ['plan', 'all'], ['state', name, true], ['execute'], ['state', null, true],
+        ]);
+        assertState(f, null, true);
+        assert.equal(f.state.activeOperation, null);
+        assert.deepEqual(await f.storage.listGraphs(), ['Custom', DEFAULT]);
+        assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+        assert.deepEqual(await f.storage.loadGraph('Custom'), complete);
+    }
+});
+
+test('empty creation still commits an unsaved binding when no note writes are needed', async t => {
+    const f = await emptyCreationFixture(t, 'Custom');
+    f.updatePlan.updates = [];
+    f.updatePlan.unchangedNoteCount = 3;
+    const result = await createGraph(f, 'empty');
+    assert.equal(result.status, 'success');
+    assert.equal(result.application.updatedNoteCount, 0);
+    assert.equal(result.application.unchangedNoteCount, 3);
+    assert.deepEqual(result.finalState, { activeGraphName: null, graphDirty: true });
+    assert.deepEqual(f.calls, [
+        ['loadGraph', 'Custom'], ['capture', 'all'], ['resolve', empty, 'all'], ['plan', 'all'],
+        ['execute'], ['state', null, true],
+    ]);
+    assertState(f, null, true);
+});
+
+test('inherited creation preserves current relationships without applying or saving a snapshot', async t => {
+    for (const [name, dirty] of [[DEFAULT, false], ['Custom', false], [DEFAULT, true], ['Custom', true], [null, true]]) {
+        const f = await fixture(t, name, dirty);
+        const result = await createGraph(f, 'inherit', async context => {
+            assert.equal(dirty, true);
+            assert.equal(context.kind, 'create-inherit');
+            assert.equal(context.activeName, name);
+            assert.equal(f.state.activeOperation, 'create');
+            return { action: 'discard' };
+        });
+        assert.deepEqual(result, {
+            sourceName: name, mode: 'inherit', status: 'success',
+            finalState: { activeGraphName: null, graphDirty: true },
+        });
+        assert.deepEqual(f.calls, [
+            ...(dirty ? [] : [['loadGraph', name], ['capture', name === DEFAULT ? 'location' : 'all']]),
+            ...(name === null && dirty ? [] : [['state', null, true]]),
+        ]);
+        assertState(f, null, true);
+        assert.equal(f.state.activeOperation, null);
+        assert.deepEqual(await f.storage.listGraphs(), ['Custom', DEFAULT]);
+        assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+        assert.deepEqual(await f.storage.loadGraph('Custom'), complete);
+    }
+});
+
+test('creation from a clean unbound graph checks actual relationships before continuing', async t => {
+    for (const mode of ['empty', 'inherit']) {
+        const f = await emptyCreationFixture(t, null);
+        const result = await createGraph(f, mode, async context => {
+            assert.equal(context.activeName, null);
+            assert.equal(context.kind, mode === 'empty' ? 'create-empty' : 'create-inherit');
+            return { action: 'discard' };
+        });
+        assert.equal(result.status, 'success');
+        assert.equal(result.sourceName, null);
+        assert.deepEqual(f.calls, [
+            ['capture', 'all'],
+            ...(mode === 'empty' ? [['resolve', empty, 'all'], ['plan', 'all'], ['state', null, true], ['execute']] : [['state', null, true]]),
+        ]);
+        assertState(f, null, true);
+    }
+});
+
+test('cancelled creation leaves the original binding and snapshots intact', async t => {
+    for (const mode of ['empty', 'inherit']) {
+        const f = await fixture(t, 'Custom', true);
+        for (const resolver of [undefined, async () => ({ action: 'cancel' })]) {
+            assert.deepEqual(await createGraph(f, mode, resolver), {
+                sourceName: 'Custom', mode, status: 'cancelled',
+                finalState: { activeGraphName: 'Custom', graphDirty: true },
+            });
+            assert.deepEqual(f.calls, []);
+            assertState(f, 'Custom', true);
+            assert.equal(f.state.activeOperation, null);
+        }
+        assert.deepEqual(await f.storage.listGraphs(), ['Custom', DEFAULT]);
+    }
+});
+
+test('creation forwards source protection failures and does not proceed to application or unbinding', async t => {
+    for (const mode of ['empty', 'inherit']) {
+        for (const stage of ['check', 'decision', 'save', 'save-state']) {
+            const f = await fixture(t, 'Custom', stage !== 'check');
+            const error = new Error(stage + ' failed');
+            let resolver = async () => ({ action: 'overwrite' });
+            if (stage === 'check') {
+                f.graph.captureGraph = async () => { throw error; };
+                resolver = async () => assert.fail('Failed check must not request a decision');
+            } else if (stage === 'decision') {
+                resolver = async () => { throw error; };
+            } else if (stage === 'save') {
+                f.storage.saveGraph = async () => { throw error; };
+            } else {
+                f.graph.captureGraph = async () => next;
+                f.adapter.saveData = async () => { throw error; };
+            }
+            const result = await createGraph(f, mode, resolver);
+            assert.deepEqual(result, {
+                sourceName: 'Custom', mode, status: 'failure', stage, error,
+                finalState: { activeGraphName: 'Custom', graphDirty: stage !== 'check' },
+            });
+            assert.strictEqual(result.error, error);
+            assertState(f, 'Custom', stage !== 'check');
+            assert.equal(f.state.activeOperation, null);
+            if (stage === 'save-state') assert.deepEqual(await f.storage.loadGraph('Custom'), next);
+        }
+    }
+});
+
+test('empty creation retains a completed source save-as and uses the same operation lock', async t => {
+    const f = await emptyCreationFixture(t, 'Custom', true);
+    const execute = f.graph.executeGraphUpdatePlan;
+    f.graph.executeGraphUpdatePlan = async plan => {
+        assertState(f, 'Backup', true);
+        assert.equal(f.state.activeOperation, 'create');
+        return execute(plan);
+    };
+    const result = await createGraph(f, 'empty', async context => {
+        assert.ok(context.allowedActions.includes('save-as'));
+        assert.equal(f.state.activeOperation, 'create');
+        await assert.rejects(f.state.runExclusive('switch', async () => assert.fail('Concurrent switch must not run')),
+            { code: 'PLUGIN_OPERATION_IN_PROGRESS' });
+        return { action: 'save-as', name: 'Backup' };
+    });
+    assert.equal(result.status, 'success');
+    assert.equal(result.sourceName, 'Custom');
+    assert.deepEqual(f.calls, [
+        ['assertGraphNameAvailable', 'Backup'], ['capture', 'all'], ['assertGraphNameAvailable', 'Backup'],
+        ['saveGraph', 'Backup', complete], ['state', 'Backup', false],
+        ['resolve', empty, 'all'], ['plan', 'all'], ['state', 'Backup', true], ['execute'], ['state', null, true],
+    ]);
+    assertState(f, null, true);
+    assert.equal(f.state.activeOperation, null);
+    assert.deepEqual(await f.storage.listGraphs(), ['Backup', 'Custom', DEFAULT]);
+    assert.deepEqual(await f.storage.loadGraph('Backup'), complete);
+});
+
+test('inherited creation overwrites the source only when requested and then unbinds without rewriting notes', async t => {
+    const f = await fixture(t, 'Custom', true);
+    f.graph.captureGraph = async scope => {
+        f.calls.push(['capture', scope]);
+        assert.equal(f.state.activeOperation, 'create');
+        return next;
+    };
+    const result = await createGraph(f, 'inherit', async context => {
+        assert.deepEqual(context.allowedActions, ['overwrite', 'discard', 'cancel']);
+        return { action: 'overwrite' };
+    });
+    assert.deepEqual(result, {
+        sourceName: 'Custom', mode: 'inherit', status: 'success',
+        finalState: { activeGraphName: null, graphDirty: true },
+    });
+    assert.deepEqual(f.calls, [
+        ['capture', 'all'], ['saveGraph', 'Custom', next], ['state', 'Custom', false], ['state', null, true],
+    ]);
+    assertState(f, null, true);
+    assert.equal(f.state.activeOperation, null);
+    assert.deepEqual(await f.storage.loadGraph('Custom'), next);
+    assert.deepEqual(await f.storage.listGraphs(), ['Custom', DEFAULT]);
+});
+
+test('empty creation failure after source saving preserves the saved binding or forwards incomplete rollback', async t => {
+    for (const incomplete of [false, true]) {
+        const f = await emptyCreationFixture(t, 'Custom', true);
+        const error = new Error('write failed');
+        const rollbackFailures = incomplete ? [{ path: 'A.md', error: new Error('rollback failed') }] : [];
+        f.graph.executeGraphUpdatePlan = async () => {
+            assertState(f, 'Backup', true);
+            return { status: 'failure', failedNotePath: 'A.md', error, rollbackFailures };
+        };
+        const result = await createGraph(f, 'empty', async () => ({ action: 'save-as', name: 'Backup' }));
+        const finalName = incomplete ? null : 'Backup';
+        assert.deepEqual(result, {
+            sourceName: 'Custom', mode: 'empty', status: 'failure', stage: 'apply', snapshot: empty,
+            finalState: { activeGraphName: finalName, graphDirty: incomplete },
+            application: { status: 'failure', stage: 'write', error, resolution: f.resolution,
+                failedNotePath: 'A.md', rollbackFailures },
+        });
+        assert.strictEqual(result.application.error, error);
+        assert.strictEqual(result.application.rollbackFailures, rollbackFailures);
+        assertState(f, finalName, incomplete);
+        assert.equal(f.calls.some(call => call[0] === 'rollback'), false);
+        assert.deepEqual(await f.storage.loadGraph('Backup'), complete);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
+test('empty creation final state failure rolls back the note plan and returns recovery details', async t => {
+    const f = await emptyCreationFixture(t, 'Custom');
+    const error = new Error('unbind failed');
+    const save = f.adapter.saveData;
+    f.adapter.saveData = async data => {
+        if (data.graphData.activeGraphName === null) throw error;
+        return save(data);
+    };
+    const result = await createGraph(f, 'empty');
+    assert.deepEqual(result, {
+        sourceName: 'Custom', mode: 'empty', status: 'failure', stage: 'apply', snapshot: empty,
+        finalState: { activeGraphName: 'Custom', graphDirty: false },
+        application: { status: 'failure', stage: 'state', error, resolution: f.resolution, rollbackFailures: [] },
+    });
+    assert.strictEqual(result.application.error, error);
+    assert.deepEqual(f.calls, [
+        ['loadGraph', 'Custom'], ['capture', 'all'], ['resolve', empty, 'all'], ['plan', 'all'],
+        ['state', 'Custom', true], ['execute'], ['rollback'], ['state', 'Custom', false],
+    ]);
+    assertState(f, 'Custom', false);
+    assert.equal(f.state.activeOperation, null);
+});
+
+test('inherited creation state failure preserves the state before unbinding and any completed overwrite', async t => {
+    for (const overwrite of [false, true]) {
+        const f = await fixture(t, 'Custom', true);
+        const error = new Error('unbind failed');
+        f.graph.captureGraph = async () => next;
+        const save = f.adapter.saveData;
+        f.adapter.saveData = async data => {
+            if (data.graphData.activeGraphName === null) throw error;
+            return save(data);
+        };
+        const result = await createGraph(f, 'inherit', async () => ({ action: overwrite ? 'overwrite' : 'discard' }));
+        assert.deepEqual(result, {
+            sourceName: 'Custom', mode: 'inherit', status: 'failure', stage: 'state', error,
+            finalState: { activeGraphName: 'Custom', graphDirty: !overwrite },
+        });
+        assert.strictEqual(result.error, error);
+        assertState(f, 'Custom', !overwrite);
+        assert.deepEqual(await f.storage.loadGraph('Custom'), overwrite ? next : complete);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
 test('save-as captures all relations, validates the name twice and activates the new custom graph', async t => {
     const f = await fixture(t, DEFAULT, true);
     assert.deepEqual(await f.service.prepareLocationGraphSync(async () => ({ action: 'save-as', name: 'Backup' })),

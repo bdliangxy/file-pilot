@@ -262,7 +262,7 @@ test('saves, overwrites and saves as while refreshing both graph toolbars', asyn
     assert.equal(graphService.captures, 3);
 });
 
-test('renames and deletes current or inactive snapshots without capturing graph relations', async t => {
+test('renames current or inactive snapshots and deletes inactive snapshots without capturing relations', async t => {
     const { leaves, app, storage, state, graphService } = await setup(t, {
         names: ['Active', 'Other'], activeName: 'Active', graphDirty: true,
     });
@@ -288,16 +288,96 @@ test('renames and deletes current or inactive snapshots without capturing graph 
     button(modal.contentEl, en.graphDelete).click();
     await until(() => !state.isOperationInProgress && app.openModals.size === 0);
     assert.deepEqual(state.getGraphState(), { activeGraphName: 'Current', graphDirty: true });
-    await state.setGraphState('Current', false);
-
-    await menuAction(second, 'Current', en.graphDelete);
-    modal = currentModal(app);
-    button(modal.contentEl, en.graphDelete).click();
-    await until(() => !state.isOperationInProgress && app.openModals.size === 0);
-    await until(() => leaves.slice(0, 2).every(leaf => selector(leaf).text === en.graphUnsaved));
-    assert.deepEqual(state.getGraphState(), { activeGraphName: null, graphDirty: true });
-    assert.deepEqual(await storage.listGraphs(), []);
+    assert.deepEqual(await storage.listGraphs(), ['Current']);
     assert.equal(graphService.captures, 0);
+});
+
+test('delete refuses an active snapshot and rechecks the binding at confirmation time', async t => {
+    const { leaves, app, storage, state, graphService } = await setup(t, {
+        names: ['Active', 'Other'], activeName: 'Active', graphDirty: true,
+    });
+    const log = t.mock.method(console, 'error', () => {});
+    const remove = storage.deleteGraph.bind(storage);
+    let deletes = 0;
+    storage.deleteGraph = async name => { deletes++; return remove(name); };
+    for (const [target, activeName] of [['Active', 'Active'], ['Other', 'Other']]) {
+        await menuAction(leaves[0], target, en.graphDelete);
+        const modal = currentModal(app);
+        if (target === 'Other') await state.setGraphState(activeName, false);
+        const feedback = byClass(modal.contentEl, 'file-pilot-graph-action-feedback');
+        button(modal.contentEl, en.graphDelete).click();
+        await until(() => feedback.classes.has('is-error'));
+        assert.equal(log.mock.calls.at(-1).arguments[1].code, 'FILE_GRAPH_ACTIVE_DELETE_PROTECTED');
+        assert.equal(deletes, 0);
+        assert.equal(state.activeOperation, null);
+        assert.deepEqual(state.getGraphState(), { activeGraphName: activeName, graphDirty: target === 'Active' });
+        assert.deepEqual(await storage.listGraphs(), ['Active', 'Other']);
+        modal.close();
+    }
+    assert.equal(graphService.captures, 0);
+});
+
+test('delete rejects an active graph even when the requested name differs in case', async t => {
+    const { bars, storage, state } = await setup(t, { names: ['Active'], activeName: 'Active' });
+    const toolbar = [...bars.entries.values()][0].toolbar;
+    await assert.rejects(
+        state.runExclusive('delete', () => toolbar.executeAction({ kind: 'delete', name: 'ACTIVE' }, '', false)),
+        { code: 'FILE_GRAPH_ACTIVE_DELETE_PROTECTED' },
+    );
+    assert.deepEqual(await storage.listGraphs(), ['Active']);
+    assert.deepEqual(state.getGraphState(), { activeGraphName: 'Active', graphDirty: false });
+    assert.equal(state.activeOperation, null);
+});
+
+test('inactive deletion holds the lock through storage removal without persisting graph state', async t => {
+    const { leaves, app, storage, state, graphService } = await setup(t, {
+        names: ['Active', 'Other'], activeName: 'Active', graphDirty: true,
+    });
+    const remove = storage.deleteGraph.bind(storage);
+    let release;
+    let entered = false;
+    const pending = new Promise(resolve => { release = resolve; });
+    storage.deleteGraph = async name => {
+        assert.equal(name, 'Other');
+        entered = true;
+        await pending;
+        return remove(name);
+    };
+    state.setGraphState = async () => assert.fail('Inactive deletion must not persist graph state');
+    await menuAction(leaves[0], 'Other', en.graphDelete);
+    const modal = currentModal(app);
+    button(modal.contentEl, en.graphDelete).click();
+    try {
+        await until(() => entered);
+        assert.equal(state.activeOperation, 'delete');
+        assert.deepEqual(await storage.listGraphs(), ['Active', 'Other']);
+        await assert.rejects(state.runExclusive('switch', async () => assert.fail('Concurrent switch must not run')),
+            { code: 'PLUGIN_OPERATION_IN_PROGRESS' });
+    } finally {
+        release();
+        await until(() => !state.isOperationInProgress && app.openModals.size === 0);
+    }
+    assert.deepEqual(await storage.listGraphs(), ['Active']);
+    assert.deepEqual(state.getGraphState(), { activeGraphName: 'Active', graphDirty: true });
+    assert.equal(graphService.captures, 0);
+});
+
+test('deletion of a missing inactive snapshot preserves the current graph state', async t => {
+    const { leaves, app, storage, state } = await setup(t, {
+        names: ['Active', 'Other'], activeName: 'Active',
+    });
+    t.mock.method(console, 'error', () => {});
+    await menuAction(leaves[0], 'Other', en.graphDelete);
+    const modal = currentModal(app);
+    await storage.deleteGraph('Other');
+    const feedback = byClass(modal.contentEl, 'file-pilot-graph-action-feedback');
+    button(modal.contentEl, en.graphDelete).click();
+    await until(() => feedback.classes.has('is-error'));
+    assert.ok(feedback.text.includes(en.graphMissing.replace('{name}', 'Other')));
+    assert.deepEqual(await storage.listGraphs(), ['Active']);
+    assert.deepEqual(state.getGraphState(), { activeGraphName: 'Active', graphDirty: false });
+    assert.equal(state.activeOperation, null);
+    modal.close();
 });
 
 test('blocks simultaneous dialogs and duplicate submissions, including while a view closes', async t => {
@@ -411,13 +491,12 @@ test('dialog submission rechecks the shared lock and refuses a stale overwrite t
     modal.close();
 });
 
-test('save, rename and delete retain the lock through graph state persistence', async t => {
+test('save and rename retain the lock through graph state persistence', async t => {
     const { leaves, app, state, storage, workspace } = await setup(t);
     const persist = state.setGraphState.bind(state);
     const cases = [
         { kind: 'save', label: en.graphSave, name: 'First', oldName: null },
         { kind: 'rename', label: en.graphRename, name: 'Renamed', oldName: 'First' },
-        { kind: 'delete', label: en.graphDelete, name: null, oldName: 'Renamed' },
     ];
     for (const { kind, label, name, oldName } of cases) {
         let release;
@@ -426,7 +505,7 @@ test('save, rename and delete retain the lock through graph state persistence', 
         state.setGraphState = async (value, dirty) => {
             entered = true;
             assert.equal(value, name);
-            assert.equal(dirty, kind === 'delete');
+            assert.equal(dirty, false);
             await pending;
             return persist(value, dirty);
         };
@@ -436,13 +515,13 @@ test('save, rename and delete retain the lock through graph state persistence', 
             await menuAction(leaves[0], oldName, label);
         }
         const modal = currentModal(app);
-        if (kind !== 'delete') inputName(modal, name);
+        inputName(modal, name);
         button(modal.contentEl, label).click();
         try {
             await until(() => entered);
             assert.equal(state.activeOperation, kind);
             assert.equal(state.getActiveGraphName(), oldName);
-            assert.deepEqual(await storage.listGraphs(), name === null ? [] : [name]);
+            assert.deepEqual(await storage.listGraphs(), [name]);
             for (const operation of ['sync', 'clear', 'settings', 'portal', 'edit']) {
                 await assert.rejects(
                     state.runExclusive(operation, async () => assert.fail('Conflicting action ran')),
@@ -453,10 +532,10 @@ test('save, rename and delete retain the lock through graph state persistence', 
             release();
             await until(() => !state.isOperationInProgress && app.openModals.size === 0);
         }
-        const expected = name === null ? en.graphUnsaved : 'Current graph: ' + name;
+        const expected = 'Current graph: ' + name;
         await until(() => leaves.filter(leaf => leaf.getViewState().type === 'graph')
             .every(leaf => selector(leaf).text === expected));
-        assert.deepEqual(state.getGraphState(), { activeGraphName: name, graphDirty: kind === 'delete' });
+        assert.deepEqual(state.getGraphState(), { activeGraphName: name, graphDirty: false });
         if (kind === 'rename') {
             const newLeaf = graphLeaf();
             leaves.push(newLeaf);

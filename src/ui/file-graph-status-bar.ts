@@ -17,6 +17,7 @@ import {
 	type GraphAction,
 } from './file-graph-action-modal';
 
+import { FilePilotError } from '../error';
 import { t } from '../i18n';
 interface GraphActionState {
 	modalOpen: boolean;
@@ -481,6 +482,15 @@ export class FileGraphStatusBar extends Component {
 			}
 
 			case 'delete': {
+				const activeName = this.stateService.getActiveGraphName();
+
+				if (
+					activeName !== null &&
+					activeName.toLowerCase() === action.name.toLowerCase()
+				) {
+					throw new FilePilotError('FILE_GRAPH_ACTIVE_DELETE_PROTECTED');
+				}
+
 				const deleted =
 					await this.storage.deleteGraph(action.name);
 
@@ -492,22 +502,9 @@ export class FileGraphStatusBar extends Component {
 					);
 				}
 
-				const message = t('graphDeleted', {
+				return t('graphDeleted', {
 					name: action.name,
 				});
-
-				if (
-					this.stateService.getActiveGraphName() ===
-					action.name
-				) {
-					return this.updateGraphState(
-						null,
-						true,
-						message,
-					);
-				}
-
-				return message;
 			}
 		}
 	}
