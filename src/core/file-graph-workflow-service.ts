@@ -54,6 +54,34 @@ export type GraphSyncDecisionResolver = (
 	name: string | null,
 ) => Promise<GraphSyncDecision>;
 
+export type GraphTransitionKind =
+	| 'switch'
+	| 'create-empty'
+	| 'create-inherit';
+
+export type GraphTransitionDecision =
+	| GraphSyncDecision
+	| { action: 'overwrite' };
+
+export interface GraphTransitionContext {
+	kind: GraphTransitionKind;
+	activeName: string | null;
+	allowedActions: readonly GraphTransitionDecision['action'][];
+}
+
+export type GraphTransitionDecisionResolver = (
+	context: GraphTransitionContext,
+) => Promise<GraphTransitionDecision>;
+
+export type GraphTransitionPreparation =
+	| { status: 'ready' }
+	| { status: 'cancelled' }
+	| {
+		status: 'failure';
+		stage: 'check' | 'decision' | 'save' | 'save-state';
+		error: unknown;
+	};
+
 export type LocationGraphSyncPreparation =
 	| { status: 'cancelled' }
 	| { status: 'ready'; shouldApply: boolean };
@@ -263,6 +291,111 @@ export class FileGraphWorkflowService {
 		if (!names.includes(name)) {
 			// The error message carries the graph name for localized feedback.
 			throw new FilePilotError('FILE_GRAPH_NOT_FOUND', name);
+		}
+	}
+
+	/**
+	 * Determine the permitted decisions for the current graph and transition.
+	 */
+	private getAllowedTransitionActions(
+		kind: GraphTransitionKind,
+		activeName: string | null,
+	): GraphTransitionDecision['action'][] {
+		const actions: GraphTransitionDecision['action'][] = [];
+
+		if (activeName !== null && !isDefaultGraphName(activeName)) {
+			actions.push('overwrite');
+		}
+
+		if (kind !== 'create-inherit') {
+			actions.push('save-as');
+		}
+
+		actions.push('discard', 'cancel');
+
+		return actions;
+	}
+
+	/**
+	 * Protect unsaved working graph changes before switching or creating a graph.
+	 * The caller owns the exclusive operation lock.
+	 */
+	private async prepareGraphTransition(
+		kind: GraphTransitionKind,
+		resolveChanges?: GraphTransitionDecisionResolver,
+	): Promise<GraphTransitionPreparation> {
+		let stage: 'check' | 'decision' | 'save' = 'check';
+
+		try {
+			const activeName = this.stateService.getActiveGraphName();
+			const check = await this.checkActiveGraphChanges();
+
+			if (check.status === 'failure') {
+				return { status: 'failure', stage: 'check', error: check.error };
+			}
+
+			let hasUnsavedChanges = check.status === 'changed';
+
+			if (check.status === 'unbound') {
+				const snapshot = await this.graphService.captureGraph('all');
+				hasUnsavedChanges = Object.values(snapshot.relations)
+					.some(targets => targets.length > 0);
+			}
+
+			if (!hasUnsavedChanges) {
+				return { status: 'ready' };
+			}
+
+			if (!resolveChanges) {
+				return { status: 'cancelled' };
+			}
+
+			stage = 'decision';
+
+			const allowedActions = this.getAllowedTransitionActions(kind, activeName);
+			const decision = await resolveChanges({
+				kind,
+				activeName,
+				allowedActions,
+			});
+
+			if (!allowedActions.includes(decision.action)) {
+				throw new FilePilotError('FILE_GRAPH_DECISION_INVALID');
+			}
+
+			if (decision.action === 'cancel') {
+				return { status: 'cancelled' };
+			}
+
+			if (decision.action === 'discard') {
+				return { status: 'ready' };
+			}
+
+			stage = 'save';
+
+			let result: GraphSaveResult;
+
+			if (decision.action === 'overwrite') {
+				if (activeName === null) {
+					throw new FilePilotError('FILE_GRAPH_DECISION_INVALID');
+				}
+
+				result = await this.saveWorkingGraph(activeName, true);
+			} else {
+				result = await this.saveWorkingGraph(decision.name, false);
+			}
+
+			if (result.status === 'state-failure') {
+				return {
+					status: 'failure',
+					stage: 'save-state',
+					error: result.error,
+				};
+			}
+
+			return { status: 'ready' };
+		} catch (error) {
+			return { status: 'failure', stage, error };
 		}
 	}
 

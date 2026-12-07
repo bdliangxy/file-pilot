@@ -640,6 +640,258 @@ test('unified save retains the new snapshot and original error when state persis
     }
 });
 
+// Test the private preparation boundary until the public transition workflows are connected.
+function prepareTransition(f, kind, resolveChanges) {
+    const operation = kind === 'switch' ? 'switch' : 'create';
+    return f.state.runExclusive(operation, () =>
+        f.service.prepareGraphTransition(kind, resolveChanges));
+}
+
+test('transition preparation skips decisions for unchanged bound graphs in their existing scopes', async t => {
+    for (const [name, scope, savedName] of [
+        ['Custom', 'all', 'Custom'],
+        ['FILE LOCATION', 'location', DEFAULT],
+    ]) {
+        const f = await fixture(t, name, false);
+        assert.deepEqual(await prepareTransition(f, 'switch', async () => assert.fail('Unchanged graph needs no decision')),
+            { status: 'ready' });
+        assert.deepEqual(f.calls, [['loadGraph', savedName], ['capture', scope]]);
+        assertState(f, name, false);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
+test('transition preparation detects actual edits even when the dirty flag is false', async t => {
+    for (const [name, scope] of [[DEFAULT, 'location'], ['Custom', 'all']]) {
+        const f = await fixture(t, name, false);
+        f.graph.captureGraph = async value => {
+            f.calls.push(['capture', value]);
+            return next;
+        };
+        assert.deepEqual(await prepareTransition(f, 'switch', async context => {
+            assert.equal(context.activeName, name);
+            assert.equal(f.state.activeOperation, 'switch');
+            return { action: 'discard' };
+        }), { status: 'ready' });
+        assert.deepEqual(f.calls, [['loadGraph', name], ['capture', scope]]);
+        assertState(f, name, false);
+    }
+});
+
+test('clean unbound transition checks all managed relations and prompts only when relations exist', async t => {
+    for (const kind of ['switch', 'create-empty', 'create-inherit']) {
+        const f = await fixture(t, null, false);
+        let current = empty;
+        f.graph.captureGraph = async scope => {
+            f.calls.push(['capture', scope]);
+            return current;
+        };
+        let decisions = 0;
+        const resolve = async context => {
+            decisions++;
+            assert.equal(context.activeName, null);
+            assert.equal(context.kind, kind);
+            return { action: 'cancel' };
+        };
+        assert.deepEqual(await prepareTransition(f, kind, resolve), { status: 'ready' });
+        assert.equal(decisions, 0);
+        current = complete;
+        assert.deepEqual(await prepareTransition(f, kind, resolve), { status: 'cancelled' });
+        assert.equal(decisions, 1);
+        assert.deepEqual(f.calls, [['capture', 'all'], ['capture', 'all']]);
+        assertState(f, null, false);
+    }
+});
+
+test('dirty transition supplies only allowed decisions and cancellation or discard performs no writes', async t => {
+    for (const kind of ['switch', 'create-empty', 'create-inherit']) {
+        for (const name of ['Custom', DEFAULT, 'FILE LOCATION', null]) {
+            const f = await fixture(t, name, true);
+            const expected = [
+                ...(name === 'Custom' ? ['overwrite'] : []),
+                ...(kind === 'create-inherit' ? [] : ['save-as']),
+                'discard', 'cancel',
+            ];
+            for (const [action, status] of [['cancel', 'cancelled'], ['discard', 'ready']]) {
+                assert.deepEqual(await prepareTransition(f, kind, async context => {
+                    assert.deepEqual(context, { kind, activeName: name, allowedActions: expected });
+                    assert.equal(f.state.activeOperation, kind === 'switch' ? 'switch' : 'create');
+                    await assert.rejects(f.state.runExclusive('save', async () => assert.fail('Nested save must not run')),
+                        { code: 'PLUGIN_OPERATION_IN_PROGRESS' });
+                    return { action };
+                }), { status });
+                assert.deepEqual(f.calls, []);
+                assertState(f, name, true);
+                assert.equal(f.state.activeOperation, null);
+            }
+            assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+            assert.deepEqual(await f.storage.loadGraph('Custom'), complete);
+        }
+    }
+});
+
+test('transition without a decision resolver cancels dirty work but permits unchanged work', async t => {
+    for (const kind of ['switch', 'create-empty', 'create-inherit']) {
+        const f = await fixture(t, 'Custom', true);
+        assert.deepEqual(await prepareTransition(f, kind), { status: 'cancelled' });
+        assert.deepEqual(f.calls, []);
+        assertState(f, 'Custom', true);
+        await f.state.setGraphState('Custom', false);
+        f.calls.length = 0;
+        assert.deepEqual(await prepareTransition(f, kind), { status: 'ready' });
+        assert.deepEqual(f.calls, [['loadGraph', 'Custom'], ['capture', 'all']]);
+        assertState(f, 'Custom', false);
+    }
+});
+
+test('transition rejects forbidden decisions before saving and retains the original graph state', async t => {
+    const cases = [
+        ['switch', DEFAULT, { action: 'overwrite' }],
+        ['create-empty', 'FILE LOCATION', { action: 'overwrite' }],
+        ['switch', null, { action: 'overwrite' }],
+        ['create-inherit', null, { action: 'overwrite' }],
+        ['create-inherit', 'Custom', { action: 'save-as', name: 'Backup' }],
+        ['create-inherit', DEFAULT, { action: 'save-as', name: 'Backup' }],
+        ['create-inherit', null, { action: 'save-as', name: 'Backup' }],
+        ['switch', 'Custom', { action: 'unknown' }],
+    ];
+    for (const [kind, name, decision] of cases) {
+        const f = await fixture(t, name, true);
+        const result = await prepareTransition(f, kind, async () => decision);
+        assert.equal(result.status, 'failure');
+        assert.equal(result.stage, 'decision');
+        assert.equal(result.error.code, 'FILE_GRAPH_DECISION_INVALID');
+        assert.deepEqual(f.calls, []);
+        assertState(f, name, true);
+        assert.deepEqual(await f.storage.listGraphs(), ['Custom', DEFAULT]);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
+test('transition overwrite uses the shared save workflow under the existing operation lock', async t => {
+    for (const kind of ['switch', 'create-empty', 'create-inherit']) {
+        const f = await fixture(t, 'Custom', true);
+        f.graph.captureGraph = async scope => {
+            f.calls.push(['capture', scope]);
+            assert.equal(f.state.activeOperation, kind === 'switch' ? 'switch' : 'create');
+            return next;
+        };
+        assert.deepEqual(await prepareTransition(f, kind, async () => ({ action: 'overwrite' })),
+            { status: 'ready' });
+        assert.deepEqual(f.calls, [
+            ['capture', 'all'], ['saveGraph', 'Custom', next], ['state', 'Custom', false],
+        ]);
+        assertState(f, 'Custom', false);
+        assert.deepEqual(await f.storage.loadGraph('Custom'), next);
+        assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
+test('switch and empty creation can save as a new graph without changing the original snapshot', async t => {
+    for (const kind of ['switch', 'create-empty']) {
+        for (const name of ['Custom', DEFAULT, null]) {
+            const f = await fixture(t, name, true);
+            assert.deepEqual(await prepareTransition(f, kind, async () => ({ action: 'save-as', name: 'Backup' })),
+                { status: 'ready' });
+            assert.deepEqual(f.calls, [
+                ['assertGraphNameAvailable', 'Backup'], ['capture', 'all'],
+                ['assertGraphNameAvailable', 'Backup'], ['saveGraph', 'Backup', complete],
+                ['state', 'Backup', false],
+            ]);
+            assertState(f, 'Backup', false);
+            assert.deepEqual(await f.storage.loadGraph('Backup'), complete);
+            assert.deepEqual(await f.storage.loadGraph('Custom'), complete);
+            assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+        }
+    }
+});
+
+test('transition preparation reports missing and invalid baseline snapshots as check failures', async t => {
+    const f = await fixture(t, 'Custom', false);
+    const path = join(f.directory, 'Custom.json');
+    await rm(path);
+    const resolve = async () => assert.fail('Failed check must not request a decision');
+    let result = await prepareTransition(f, 'switch', resolve);
+    assert.equal(result.status, 'failure');
+    assert.equal(result.stage, 'check');
+    assert.equal(result.error.code, 'ENOENT');
+    assert.deepEqual(f.calls, [['loadGraph', 'Custom']]);
+    await writeFile(path, '{bad json');
+    f.calls.length = 0;
+    result = await prepareTransition(f, 'create-empty', resolve);
+    assert.equal(result.status, 'failure');
+    assert.equal(result.stage, 'check');
+    assert.equal(result.error.code, 'FILE_GRAPH_SNAPSHOT_INVALID');
+    assert.deepEqual(f.calls, [['loadGraph', 'Custom']]);
+    assertState(f, 'Custom', false);
+    assert.equal(f.state.activeOperation, null);
+});
+
+test('transition preparation preserves capture and decision errors and releases the operation lock', async t => {
+    for (const name of ['Custom', DEFAULT, null]) {
+        const f = await fixture(t, name, false);
+        const error = new Error('capture failed');
+        f.graph.captureGraph = async () => { throw error; };
+        const result = await prepareTransition(f, 'switch', async () => assert.fail('Failed check must not request a decision'));
+        assert.deepEqual(result, { status: 'failure', stage: 'check', error });
+        assert.strictEqual(result.error, error);
+        assertState(f, name, false);
+        assert.equal(f.state.activeOperation, null);
+    }
+    const f = await fixture(t, 'Custom', true);
+    const error = new Error('decision failed');
+    const result = await prepareTransition(f, 'create-inherit', async () => { throw error; });
+    assert.deepEqual(result, { status: 'failure', stage: 'decision', error });
+    assert.strictEqual(result.error, error);
+    assert.deepEqual(f.calls, []);
+    assertState(f, 'Custom', true);
+    assert.equal(f.state.activeOperation, null);
+});
+
+test('transition preparation reports validation, capture and storage save failures without committing state', async t => {
+    const invalid = await fixture(t, 'Custom', true);
+    const invalidResult = await prepareTransition(invalid, 'switch', async () => ({ action: 'save-as', name: 'custom' }));
+    assert.equal(invalidResult.status, 'failure');
+    assert.equal(invalidResult.stage, 'save');
+    assert.equal(invalidResult.error.code, 'FILE_GRAPH_NAME_EXISTS');
+    assertState(invalid, 'Custom', true);
+    for (const phase of ['capture', 'storage']) {
+        for (const action of ['overwrite', 'save-as']) {
+            const f = await fixture(t, 'Custom', true);
+            const error = new Error(phase + ' failed');
+            if (phase === 'capture') f.graph.captureGraph = async () => { throw error; };
+            else f.storage.saveGraph = async () => { throw error; };
+            const decision = action === 'overwrite' ? { action } : { action, name: 'Backup' };
+            const result = await prepareTransition(f, 'switch', async () => decision);
+            assert.deepEqual(result, { status: 'failure', stage: 'save', error });
+            assert.strictEqual(result.error, error);
+            assertState(f, 'Custom', true);
+            assert.equal(f.state.activeOperation, null);
+            assert.deepEqual(await f.storage.loadGraph('Custom'), complete);
+            assert.deepEqual(await f.storage.listGraphs(), ['Custom', DEFAULT]);
+        }
+    }
+});
+
+test('transition preparation stops after save-state failure while retaining the saved snapshot', async t => {
+    for (const action of ['overwrite', 'save-as']) {
+        const f = await fixture(t, 'Custom', true);
+        const error = new Error('state failed');
+        f.graph.captureGraph = async () => next;
+        f.adapter.saveData = async () => { throw error; };
+        const name = action === 'overwrite' ? 'Custom' : 'Backup';
+        const decision = action === 'overwrite' ? { action } : { action, name };
+        const result = await prepareTransition(f, 'switch', async () => decision);
+        assert.deepEqual(result, { status: 'failure', stage: 'save-state', error });
+        assert.strictEqual(result.error, error);
+        assertState(f, 'Custom', true);
+        assert.equal(f.state.activeOperation, null);
+        assert.deepEqual(await f.storage.loadGraph(name), next);
+        assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+    }
+});
+
 test('save-as captures all relations, validates the name twice and activates the new custom graph', async t => {
     const f = await fixture(t, DEFAULT, true);
     assert.deepEqual(await f.service.prepareLocationGraphSync(async () => ({ action: 'save-as', name: 'Backup' })),
