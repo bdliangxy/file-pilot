@@ -1558,6 +1558,90 @@ test('inherited creation state failure preserves the state before unbinding and 
     }
 });
 
+test('switch and empty creation forward the same progress callback to planning, writing and state rollback', async t => {
+    for (const mode of ['switch', 'empty']) {
+        const f = mode === 'switch' ? await applicationFixture(t, 'Custom') : await emptyCreationFixture(t, 'Custom');
+        const events = [];
+        const onProgress = progress => events.push(progress);
+        const plan = f.graph.buildGraphUpdatePlan;
+        const execute = f.graph.executeGraphUpdatePlan;
+        const rollback = f.graph.rollbackGraphUpdates;
+        f.graph.buildGraphUpdatePlan = async (resolution, scope, callback) => {
+            assert.strictEqual(callback, onProgress);
+            callback({ stage: 'plan', completed: 0, total: 3 });
+            return plan(resolution, scope);
+        };
+        f.graph.executeGraphUpdatePlan = async (value, callback) => {
+            assert.strictEqual(callback, onProgress);
+            callback({ stage: 'write', completed: 1, total: 1 });
+            return execute(value);
+        };
+        f.graph.rollbackGraphUpdates = async (updates, callback) => {
+            assert.strictEqual(callback, onProgress);
+            callback({ stage: 'rollback', completed: 1, total: 1 });
+            return rollback(updates);
+        };
+        const target = mode === 'switch' ? DEFAULT : null;
+        const error = new Error('commit failed');
+        const save = f.adapter.saveData;
+        f.adapter.saveData = async data => {
+            if (data.graphData.activeGraphName === target) throw error;
+            return save(data);
+        };
+        const result = await f.state.runExclusive(mode === 'switch' ? 'switch' : 'create', () =>
+            mode === 'switch' ? f.service.switchGraph(DEFAULT, undefined, onProgress)
+                : f.service.createGraph('empty', undefined, onProgress));
+        assert.equal(result.status, 'failure');
+        assert.equal(result.stage, 'apply');
+        assert.strictEqual(result.application.error, error);
+        assert.deepEqual(events, [
+            { stage: 'resolve' }, { stage: 'plan', completed: 0, total: 3 },
+            { stage: 'write', completed: 1, total: 1 }, { stage: 'commit-state' },
+            { stage: 'rollback', completed: 1, total: 1 }, { stage: 'recover-state' },
+        ]);
+        assertState(f, 'Custom', false);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
+test('inherit creation reports only state commit, including on persistence failure', async t => {
+    for (const fail of [false, true]) {
+        const f = await fixture(t, 'Custom', true);
+        const events = [];
+        const error = new Error('unbind failed');
+        if (fail) f.adapter.saveData = async () => { throw error; };
+        const result = await f.state.runExclusive('create', () =>
+            f.service.createGraph('inherit', async () => ({ action: 'discard' }), progress => {
+                events.push(progress);
+            }));
+        assert.deepEqual(events, [{ stage: 'commit-state' }]);
+        assert.equal(result.status, fail ? 'failure' : 'success');
+        if (fail) assert.strictEqual(result.error, error);
+        assertState(f, fail ? 'Custom' : null, true);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
+test('cancelled, unchanged and failed preparation transitions emit no application progress', async t => {
+    const f = await fixture(t, 'Custom', true);
+    const events = [];
+    const onProgress = progress => events.push(progress);
+    const cancel = async () => ({ action: 'cancel' });
+    const cases = [
+        ['switch', () => f.service.switchGraph('Custom', undefined, onProgress), 'unchanged'],
+        ['switch', () => f.service.switchGraph('Missing', undefined, onProgress), 'failure'],
+        ['switch', () => f.service.switchGraph(DEFAULT, cancel, onProgress), 'cancelled'],
+        ['create', () => f.service.createGraph('empty', cancel, onProgress), 'cancelled'],
+        ['create', () => f.service.createGraph('inherit', cancel, onProgress), 'cancelled'],
+    ];
+    for (const [operation, action, status] of cases) {
+        assert.equal((await f.state.runExclusive(operation, action)).status, status);
+        assert.deepEqual(events, []);
+        assertState(f, 'Custom', true);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
 test('save-as captures all relations, validates the name twice and activates the new custom graph', async t => {
     const f = await fixture(t, DEFAULT, true);
     assert.deepEqual(await f.service.prepareLocationGraphSync(async () => ({ action: 'save-as', name: 'Backup' })),

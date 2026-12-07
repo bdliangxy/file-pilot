@@ -7,6 +7,10 @@ import type {
 import type { FileGraphStorage } from '../data/file-graph-storage';
 import type { PluginStateService } from '../data/plugin-state-service';
 import type { PortalTreeNode } from '../utils/portal-tree-utils';
+import {
+	reportGraphProgress,
+	type GraphProgressCallback,
+} from '../utils/file-graph-progress-utils';
 import { FilePilotError } from '../error';
 import {
 	DEFAULT_GRAPH_NAME,
@@ -181,14 +185,16 @@ export class FileGraphWorkflowService {
 		resolutionScope: GraphScope,
 		coverageScope: GraphScope,
 		targetGraphName: string | null,
+		onProgress?: GraphProgressCallback,
 	): Promise<GraphApplyResult> {
 		let previousState: GraphState;
 		let resolution: GraphResolutionResult | undefined;
 		let plan: GraphUpdatePlan;
 		try {
 			previousState = this.stateService.getGraphState();
+			reportGraphProgress(onProgress, { stage: 'resolve' });
 			resolution = this.graphService.resolveGraphSnapshot(snapshot, resolutionScope);
-			plan = await this.graphService.buildGraphUpdatePlan(resolution, coverageScope);
+			plan = await this.graphService.buildGraphUpdatePlan(resolution, coverageScope, onProgress);
 
 			// Persist the dirty flag before changing any managed links.
 			if (plan.updates.length > 0) {
@@ -204,10 +210,10 @@ export class FileGraphWorkflowService {
 			};
 		}
 
-		const execution = await this.graphService.executeGraphUpdatePlan(plan);
+		const execution = await this.graphService.executeGraphUpdatePlan(plan, onProgress);
 		if (execution.status === 'failure') {
 			// The executor has already attempted to restore the affected notes.
-			const recovery = await this.recoverGraphState(previousState, execution.rollbackFailures);
+			const recovery = await this.recoverGraphState(previousState, execution.rollbackFailures, onProgress);
 			return {
 				status: 'failure',
 				stage: 'write',
@@ -224,11 +230,12 @@ export class FileGraphWorkflowService {
 			resolution.missingNodes.length > 0 ||
 			resolution.conflictingNodes.length > 0;
 		try {
+			reportGraphProgress(onProgress, { stage: 'commit-state' });
 			await this.stateService.setGraphState(targetGraphName, dirty);
 		} catch (error) {
 			// All planned writes succeeded, but the working graph state was not committed.
-			const rollbackFailures = await this.graphService.rollbackGraphUpdates(plan.updates);
-			const recovery = await this.recoverGraphState(previousState, rollbackFailures);
+			const rollbackFailures = await this.graphService.rollbackGraphUpdates(plan.updates, onProgress);
+			const recovery = await this.recoverGraphState(previousState, rollbackFailures, onProgress);
 			return {
 				status: 'failure',
 				stage: 'state',
@@ -251,7 +258,9 @@ export class FileGraphWorkflowService {
 	private async recoverGraphState(
 		previousState: GraphState,
 		rollbackFailures: readonly GraphRollbackFailure[],
+		onProgress?: GraphProgressCallback,
 	): Promise<{ stateRecoveryError?: unknown }> {
+		reportGraphProgress(onProgress, { stage: 'recover-state' });
 		try {
 			if (rollbackFailures.length > 0) {
 				await this.stateService.setGraphState(null, true);
@@ -468,6 +477,7 @@ export class FileGraphWorkflowService {
 	async switchGraph(
 		requestedName: string,
 		resolveChanges?: GraphTransitionDecisionResolver,
+		onProgress?: GraphProgressCallback,
 	): Promise<GraphSwitchResult> {
 		const sourceName = this.stateService.getActiveGraphName();
 		const targetName = isDefaultGraphName(requestedName)
@@ -533,6 +543,7 @@ export class FileGraphWorkflowService {
 			getGraphScope(targetName),
 			'all',
 			targetName,
+			onProgress,
 		);
 
 		if (application.status === 'failure') {
@@ -565,6 +576,7 @@ export class FileGraphWorkflowService {
 	async createGraph(
 		mode: GraphCreateMode,
 		resolveChanges?: GraphTransitionDecisionResolver,
+		onProgress?: GraphProgressCallback,
 	): Promise<GraphCreateResult> {
 		const sourceName = this.stateService.getActiveGraphName();
 
@@ -588,6 +600,7 @@ export class FileGraphWorkflowService {
 
 		if (mode === 'inherit') {
 			try {
+				reportGraphProgress(onProgress, { stage: 'commit-state' });
 				await this.stateService.setGraphState(null, true);
 			} catch (error) {
 				return {
@@ -617,6 +630,7 @@ export class FileGraphWorkflowService {
 			'all',
 			'all',
 			null,
+			onProgress,
 		);
 
 		if (application.status === 'failure') {

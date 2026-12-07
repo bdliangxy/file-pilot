@@ -13,6 +13,10 @@ import type { FileRecord } from './file-interface';
 import type { PortalTreeNode } from '../utils/portal-tree-utils';
 import { collectPortalTreeRelations } from '../utils/file-graph-utils';
 import {
+	reportGraphProgress,
+	type GraphProgressCallback,
+} from '../utils/file-graph-progress-utils';
+import {
 	GRAPH_SNAPSHOT_VERSION,
 	getGraphScope,
 	isGraphSnapshot,
@@ -367,12 +371,21 @@ export class FileGraphService {
 	async buildGraphUpdatePlan(
 		resolution: GraphResolutionResult,
 		scope: GraphScope,
+		onProgress?: GraphProgressCallback,
 	): Promise<GraphUpdatePlan> {
 		const targetLinks = this.buildTargetLinks(resolution);
 		const { notes, identities } = this.getGraphNodeContext(scope);
 		const updates: GraphNoteUpdate[] = [];
 		let unchangedNoteCount = 0;
+		const reportPlanProgress = (): void => {
+			reportGraphProgress(onProgress, {
+				stage: 'plan',
+				completed: updates.length + unchangedNoteCount,
+				total: notes.length,
+			});
+		};
 
+		reportPlanProgress();
 		for (const note of notes) {
 			const previousLinks = await this.readNoteLinks(note);
 			const desiredLinks = targetLinks.get(note.path) ?? new Map<string, string>();
@@ -404,6 +417,7 @@ export class FileGraphService {
 				Array.from(currentTargets).every(path => desiredLinks.has(path))
 			) {
 				unchangedNoteCount++;
+				reportPlanProgress();
 				continue;
 			}
 
@@ -417,6 +431,7 @@ export class FileGraphService {
 				previousLinks,
 				nextLinks,
 			});
+			reportPlanProgress();
 		}
 
 		return { updates, unchangedNoteCount };
@@ -446,14 +461,27 @@ export class FileGraphService {
 	 */
 	async rollbackGraphUpdates(
 		updates: readonly GraphNoteUpdate[],
+		onProgress?: GraphProgressCallback,
 	): Promise<GraphRollbackFailure[]> {
 		const failures: GraphRollbackFailure[] = [];
+		let completed = 0;
+		reportGraphProgress(onProgress, {
+			stage: 'rollback',
+			completed,
+			total: updates.length,
+		});
 		for (const update of [...updates].reverse()) {
 			try {
 				await this.writeNoteLinks(update.note, update.previousLinks);
 			} catch (error) {
 				failures.push({ path: update.note.path, error });
 			}
+			completed++;
+			reportGraphProgress(onProgress, {
+				stage: 'rollback',
+				completed,
+				total: updates.length,
+			});
 		}
 		return failures;
 	}
@@ -464,15 +492,21 @@ export class FileGraphService {
 	 */
 	async executeGraphUpdatePlan(
 		plan: GraphUpdatePlan,
+		onProgress?: GraphProgressCallback,
 	): Promise<GraphUpdateExecutionResult> {
 		const attemptedUpdates: GraphNoteUpdate[] = [];
+		reportGraphProgress(onProgress, {
+			stage: 'write',
+			completed: 0,
+			total: plan.updates.length,
+		});
 		for (const update of plan.updates) {
 			// A failed write may already have changed the note.
 			attemptedUpdates.push(update);
 			try {
 				await this.writeNoteLinks(update.note, update.nextLinks);
 			} catch (error) {
-				const rollbackFailures = await this.rollbackGraphUpdates(attemptedUpdates);
+				const rollbackFailures = await this.rollbackGraphUpdates(attemptedUpdates, onProgress);
 				return {
 					status: 'failure',
 					failedNotePath: update.note.path,
@@ -480,6 +514,11 @@ export class FileGraphService {
 					rollbackFailures,
 				};
 			}
+			reportGraphProgress(onProgress, {
+				stage: 'write',
+				completed: attemptedUpdates.length,
+				total: plan.updates.length,
+			});
 		}
 
 		return {

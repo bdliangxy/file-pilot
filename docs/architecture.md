@@ -51,6 +51,8 @@ FileGraphWorkflowService now coordinates explicit switching through switchGraph.
 
 FileGraphWorkflowService also coordinates creation of unsaved working graphs through createGraph. Both modes reuse transition preparation and the caller-owned exclusive operation lock. Empty creation applies a versioned empty snapshot with full Vault resolution and coverage, clearing only managed links and reusing application rollback and state recovery. Inherited creation preserves the current relationships without applying a snapshot and commits only an unbound dirty state after preparation. Both modes finish with a null active binding and a dirty flag without creating a new saved snapshot; any completed source save is retained. Creation results preserve the source name, mode, final state and preparation or application failure details, with application statistics only for empty creation. FileGraphStatusBar checks the current active binding under the delete operation lock before deleting a snapshot, rejects deletion of the active graph, and leaves graph state unchanged when deleting an inactive snapshot. The toolbar will omit the active graph's delete action when the switching and creation UI is connected.
 
+Graph application supports an optional synchronous progress callback. FileGraphWorkflowService reports resolution, final state commit and state recovery stages and forwards the callback to FileGraphService for planning, writing and rollback. Planning counts all successfully checked notes, writing counts successful writes, and rollback counts completed restoration attempts including failures. Empty counted stages report zero of zero. Both explicit switching and empty creation forward application progress; inherited creation reports only state commit. Progress starts after source protection and target loading, is not a completion or cancellation signal, and does not manage the operation lock. FileGraphProgressUtils defines the shared event contract and isolates synchronous observer exceptions through logging so that progress feedback does not interrupt graph operations. Automatic location synchronization does not supply a progress observer. Blocking progress presentation and detailed result presentation remain UI responsibilities.
+
 ```mermaid
 flowchart TD
     Main["FilePilotPlugin"] -->|"Initialize graph service"| Graph["FileGraphService"]
@@ -62,6 +64,7 @@ flowchart TD
     Workflow -->|"Read and update graph state"| State
     Workflow -->|"Resolve graph scope, compare directed relationships and identify protected default graph"| GraphData
     Workflow -->|"Use PortalTreeNode"| PortalTree
+    Workflow -->|"Report stages and forward progress callbacks"| ProgressUtils["FileGraphProgressUtils"]
     Main -->|"Register relation editor"| GraphMenu["ObsidianUI"]
     GraphMenu -->|"Open relation editor"| Modal["FileGraphRelationModal"]
     Main -->|"Manage and refresh graph toolbars"| Bars["FileGraphStatusBars"]
@@ -92,6 +95,7 @@ flowchart TD
     Portal -->|"Build PortalTreeNode"| PortalTree["PortalTreeUtils"]
     Graph -->|"Read records, settings and graph state; acquire edit lock and mark graph dirty"| State
     Graph -->|"Collect parent-child relationships"| GraphUtils
+    Graph -->|"Report note processing progress"| ProgressUtils
     Graph -->|"Use PortalTreeNode"| PortalTree
     GraphUtils -->|"Traverse PortalTreeNode"| PortalTree
 ```

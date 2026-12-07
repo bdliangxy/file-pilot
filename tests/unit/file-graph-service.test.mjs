@@ -1128,6 +1128,203 @@ test('an empty rollback performs no writes and reports no failures', async () =>
     assert.deepEqual(f.dataWrites, []);
 });
 
+// Exercise progress reporting with the real graph application and fake Vault.
+function progressFixture() {
+    return createFixture({
+        portalContent: '---\nfile-pilot-links: ["[[B]]"]\n---\n# Project\n',
+        extraFiles: {
+            'B.md': '---\nfile-pilot-links: ["[[Project]]"]\n---\n# B\n',
+            'Untouched.md': '# Untouched\n',
+        },
+    });
+}
+
+const progressEmptySnapshot = { version: 1, nodes: [], relations: {} };
+
+function countedProgress(stage, total) {
+    return Array.from({ length: total + 1 }, (_, completed) => ({ stage, completed, total }));
+}
+
+test('application reports plan progress for changed and unchanged notes, then writes and commits', async () => {
+    const f = await progressFixture();
+    const events = [];
+    const observations = [];
+    const result = await f.stateService.runExclusive('create', () =>
+        f.workflow.applyGraphSnapshot(progressEmptySnapshot, 'all', 'all', null, progress => {
+            events.push(progress);
+            observations.push({
+                operation: f.stateService.activeOperation,
+                writes: f.writes.length,
+                state: f.stateService.getGraphState(),
+            });
+        }));
+    assert.equal(result.status, 'success');
+    assert.equal(result.updatedNoteCount, 2);
+    assert.equal(result.unchangedNoteCount, 1);
+    assert.deepEqual(events, [
+        { stage: 'resolve' }, ...countedProgress('plan', 3),
+        ...countedProgress('write', 2), { stage: 'commit-state' },
+    ]);
+    assert.ok(observations.every(value => value.operation === 'create'));
+    assert.deepEqual(observations.slice(0, 5).map(value => value.writes), [0, 0, 0, 0, 0]);
+    assert.deepEqual(observations.slice(5).map(value => value.writes), [0, 1, 2, 2]);
+    assert.ok(observations.slice(5).every(value => value.state.graphDirty));
+    assert.deepEqual(f.properties('Project.md')['file-pilot-links'], []);
+    assert.deepEqual(f.properties('B.md')['file-pilot-links'], []);
+    assert.equal(f.contents.get('Untouched.md'), '# Untouched\n');
+    assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: null, graphDirty: true });
+    assert.equal(f.stateService.activeOperation, null);
+});
+
+test('empty plan, write and rollback stages report zero of zero without touching notes', async () => {
+    const f = await createFixture({ missingPaths: ['Project.md'] });
+    const events = [];
+    const onProgress = progress => events.push(progress);
+    const plan = await f.service.buildGraphUpdatePlan(
+        f.service.resolveGraphSnapshot(progressEmptySnapshot, 'all'), 'all', onProgress,
+    );
+    assert.deepEqual(plan, { updates: [], unchangedNoteCount: 0 });
+    assert.deepEqual(await f.service.executeGraphUpdatePlan(plan, onProgress),
+        { status: 'success', updatedNoteCount: 0, unchangedNoteCount: 0 });
+    assert.deepEqual(await f.service.rollbackGraphUpdates([], onProgress), []);
+    assert.deepEqual(events, [
+        ...countedProgress('plan', 0), ...countedProgress('write', 0), ...countedProgress('rollback', 0),
+    ]);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('plan read failure stops progress before writes and reports the original error', async () => {
+    const f = await progressFixture();
+    const events = [];
+    const read = f.app.vault.read;
+    const error = new Error('read failed');
+    f.app.vault.read = async note => {
+        if (note.path === 'B.md') throw error;
+        return read(note);
+    };
+    const result = await f.workflow.applyGraphSnapshot(progressEmptySnapshot, 'all', 'all', null,
+        progress => events.push(progress));
+    assert.equal(result.status, 'failure');
+    assert.equal(result.stage, 'prepare');
+    assert.strictEqual(result.error, error);
+    assert.deepEqual(events, [
+        { stage: 'resolve' },
+        { stage: 'plan', completed: 0, total: 3 },
+        { stage: 'plan', completed: 1, total: 3 },
+    ]);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.dataWrites, []);
+});
+
+test('failed write reports only successful writes and counts every rollback attempt including failures', async () => {
+    for (const incomplete of [false, true]) {
+        const f = await progressFixture();
+        const events = [];
+        const attempts = [];
+        const error = new Error('write failed after modification');
+        const rollbackError = new Error('rollback failed');
+        const process = f.app.fileManager.processFrontMatter;
+        f.app.fileManager.processFrontMatter = async (note, callback) => {
+            attempts.push(note.path);
+            if (incomplete && attempts.length === 3) throw rollbackError;
+            await process(note, callback);
+            if (attempts.length === 2) throw error;
+        };
+        const result = await f.workflow.applyGraphSnapshot(progressEmptySnapshot, 'all', 'all', null,
+            progress => events.push(progress));
+        assert.equal(result.status, 'failure');
+        assert.equal(result.stage, 'write');
+        assert.strictEqual(result.error, error);
+        assert.equal(result.failedNotePath, 'B.md');
+        assert.deepEqual(result.rollbackFailures, incomplete ? [{ path: 'B.md', error: rollbackError }] : []);
+        assert.deepEqual(events, [
+            { stage: 'resolve' }, ...countedProgress('plan', 3),
+            { stage: 'write', completed: 0, total: 2 },
+            { stage: 'write', completed: 1, total: 2 },
+            ...countedProgress('rollback', 2), { stage: 'recover-state' },
+        ]);
+        assert.deepEqual(attempts, ['Project.md', 'B.md', 'B.md', 'Project.md']);
+        assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[B]]']);
+        assert.deepEqual(f.properties('B.md')['file-pilot-links'], incomplete ? [] : ['[[Project]]']);
+        assert.deepEqual(f.stateService.getGraphState(),
+            { activeGraphName: incomplete ? null : 'Saved', graphDirty: incomplete });
+    }
+});
+
+test('state commit failure reports rollback and recovery even when the update plan is empty', async () => {
+    for (const withWrites of [true, false]) {
+        const f = withWrites ? await progressFixture() : await createFixture();
+        const events = [];
+        const error = new Error('commit failed');
+        const save = f.adapter.saveData;
+        f.adapter.saveData = async data => {
+            if (data.graphData.activeGraphName === null) throw error;
+            return save(data);
+        };
+        const result = await f.workflow.applyGraphSnapshot(progressEmptySnapshot, 'all', 'all', null,
+            progress => events.push(progress));
+        assert.equal(result.status, 'failure');
+        assert.equal(result.stage, 'state');
+        assert.strictEqual(result.error, error);
+        assert.deepEqual(result.rollbackFailures, []);
+        assert.deepEqual(events, [
+            { stage: 'resolve' }, ...countedProgress('plan', withWrites ? 3 : 1),
+            ...countedProgress('write', withWrites ? 2 : 0), { stage: 'commit-state' },
+            ...countedProgress('rollback', withWrites ? 2 : 0), { stage: 'recover-state' },
+        ]);
+        assert.deepEqual(f.stateService.getGraphState(), { activeGraphName: 'Saved', graphDirty: false });
+        if (withWrites) {
+            assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[B]]']);
+            assert.deepEqual(f.properties('B.md')['file-pilot-links'], ['[[Project]]']);
+        } else assert.deepEqual(f.writes, []);
+    }
+});
+
+test('throwing synchronous progress observers do not change successful writes or failure recovery', async t => {
+    const warning = t.mock.method(console, 'warn', () => {});
+    for (const failWrite of [false, true]) {
+        const f = await progressFixture();
+        const events = [];
+        const observerError = new Error('observer failed');
+        const writeError = new Error('write failed');
+        if (failWrite) {
+            const process = f.app.fileManager.processFrontMatter;
+            let attempts = 0;
+            f.app.fileManager.processFrontMatter = async (note, callback) => {
+                await process(note, callback);
+                if (++attempts === 2) throw writeError;
+            };
+        }
+        const result = await f.workflow.applyGraphSnapshot(progressEmptySnapshot, 'all', 'all', null, progress => {
+            events.push(progress);
+            throw observerError;
+        });
+        assert.deepEqual(events, [
+            { stage: 'resolve' }, ...countedProgress('plan', 3),
+            ...(failWrite ? [
+                { stage: 'write', completed: 0, total: 2 },
+                { stage: 'write', completed: 1, total: 2 },
+                ...countedProgress('rollback', 2), { stage: 'recover-state' },
+            ] : [...countedProgress('write', 2), { stage: 'commit-state' }]),
+        ]);
+        assert.equal(warning.mock.calls.length, events.length);
+        assert.ok(warning.mock.calls.every(call => call.arguments[1] === observerError));
+        warning.mock.resetCalls();
+        if (failWrite) {
+            assert.equal(result.status, 'failure');
+            assert.strictEqual(result.error, writeError);
+            assert.deepEqual(result.rollbackFailures, []);
+            assert.deepEqual(f.properties('Project.md')['file-pilot-links'], ['[[B]]']);
+        } else {
+            assert.equal(result.status, 'success');
+            assert.deepEqual(f.properties('Project.md')['file-pilot-links'], []);
+        }
+        assert.deepEqual(f.stateService.getGraphState(),
+            { activeGraphName: failWrite ? 'Saved' : null, graphDirty: !failWrite });
+    }
+});
+
 test('writes the portal root and direct child relationships, including empty folders', async () => {
     const records = [
         makeFileRecord('report', { path: 'Docs/report.pdf', shadowNotePath: 'ShadowNotes/report.md' }),
