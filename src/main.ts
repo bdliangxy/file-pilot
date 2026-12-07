@@ -146,7 +146,7 @@ export default class FilePilotPlugin extends Plugin {
 		);
 		this.fileGraphStatusBars = new FileGraphStatusBars(
 			this.app,
-			this.fileGraphService,
+			this.fileGraphWorkflowService,
 			this.fileGraphStorage,
 			this.stateService,
 		);

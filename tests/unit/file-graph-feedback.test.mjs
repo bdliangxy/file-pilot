@@ -12,7 +12,7 @@ const jiti = createJiti(import.meta.url, {
         ),
     },
 });
-const { showFileGraphFeedback, showLocationGraphSyncFeedback } = await jiti.import('../../src/utils/file-graph-utils.ts');
+const { showFileGraphFeedback, showLocationGraphSyncFeedback, getGraphOperationErrorMessage } = await jiti.import('../../src/utils/file-graph-utils.ts');
 const { FilePilotError } = await jiti.import('../../src/error.ts');
 const { en } = await jiti.import('../../src/i18n/locales/en.ts');
 const { zh } = await jiti.import('../../src/i18n/locales/zh.ts');
@@ -138,5 +138,24 @@ test('synchronization failure warns about incomplete rollback and state recovery
     } finally {
         setLanguage('en');
         Notice.messages.length = 0;
+    }
+});
+
+test('save target errors use existing localized management messages', () => {
+    try {
+        for (const [language, locale] of [['en', en], ['zh', zh]]) {
+            setLanguage(language);
+            assert.equal(
+                getGraphOperationErrorMessage(new FilePilotError('FILE_GRAPH_ACTIVE_CHANGED')),
+                locale.graphActiveNameChanged,
+            );
+            const name = 'Missing graph';
+            assert.equal(
+                getGraphOperationErrorMessage(new FilePilotError('FILE_GRAPH_NOT_FOUND', name)),
+                locale.graphMissing.replace('{name}', name),
+            );
+        }
+    } finally {
+        setLanguage('en');
     }
 });

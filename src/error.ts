@@ -21,6 +21,8 @@ export type FilePilotErrorCode =
 	| 'FILE_GRAPH_NAME_INVALID'//Invalid graph filename
 	| 'FILE_GRAPH_NAME_EXISTS'
 	| 'FILE_GRAPH_DEFAULT_PROTECTED'
+	| 'FILE_GRAPH_ACTIVE_CHANGED'
+	| 'FILE_GRAPH_NOT_FOUND'
 	| 'FILE_GRAPH_SNAPSHOT_INVALID';//Invalid graph data format
 
 export class FilePilotError extends Error {

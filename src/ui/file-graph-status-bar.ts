@@ -7,7 +7,7 @@ import {
 	type WorkspaceLeaf,
 } from 'obsidian';
 
-import type { FileGraphService } from '../core/file-graph-service';
+import type { FileGraphWorkflowService } from '../core/file-graph-workflow-service';
 import type { FileGraphStorage } from '../data/file-graph-storage';
 import { isDefaultGraphName } from '../data/file-graph-data';
 import type { PluginStateService } from '../data/plugin-state-service';
@@ -17,7 +17,6 @@ import {
 	type GraphAction,
 } from './file-graph-action-modal';
 
-import { FilePilotError } from '../error';
 import { t } from '../i18n';
 interface GraphActionState {
 	modalOpen: boolean;
@@ -38,7 +37,7 @@ export class FileGraphStatusBar extends Component {
 	constructor(
 		private readonly app: App,
 		private readonly graphContainer: HTMLElement,
-		private readonly graphService: FileGraphService,
+		private readonly workflowService: FileGraphWorkflowService,
 		private readonly storage: FileGraphStorage,
 		private readonly stateService: PluginStateService,
 		private readonly actionState: GraphActionState,
@@ -439,36 +438,21 @@ export class FileGraphStatusBar extends Component {
 	): Promise<string> {
 		switch (action.kind) {
 			case 'save': {
-				if (!this.storage.isValidGraphName(name)) {
-					throw new FilePilotError(
-						'FILE_GRAPH_NAME_INVALID',
-						`Invalid graph name: ${name}`,
+				const result = await this.workflowService.saveWorkingGraph(
+					name,
+					overwrite,
+				);
+				const message = t('graphSaved', { name });
+
+				if (result.status === 'state-failure') {
+					console.error(
+						'Failed to persist graph state:',
+						result.error,
 					);
+					return t('graphStateUpdateFailed', { message });
 				}
 
-				await this.validateSaveTarget(
-					name,
-					overwrite,
-				);
-
-				const snapshot =
-					await this.graphService.captureGraph('all');
-
-				await this.validateSaveTarget(
-					name,
-					overwrite,
-				);
-
-				await this.storage.saveGraph(
-					name,
-					snapshot,
-				);
-
-				return this.updateGraphState(
-					name,
-					false,
-					t('graphSaved', { name }),
-				);
+				return message;
 			}
 
 			case 'rename': {
@@ -525,33 +509,6 @@ export class FileGraphStatusBar extends Component {
 
 				return message;
 			}
-		}
-	}
-
-	private async validateSaveTarget(
-		name: string,
-		overwrite: boolean,
-	): Promise<void> {
-		if (!overwrite) {
-			await this.storage.assertGraphNameAvailable(name);
-			return;
-		}
-
-		if (isDefaultGraphName(name)) {
-			throw new FilePilotError('FILE_GRAPH_DEFAULT_PROTECTED');
-		}
-
-		// The active graph may have changed while the save dialog was open.
-		if (this.stateService.getActiveGraphName() !== name) {
-			throw new Error(t('graphActiveNameChanged'));
-		}
-
-		const names = await this.storage.listGraphs();
-
-		if (!names.includes(name)) {
-			throw new Error(
-				t('graphMissing', { name }),
-			);
 		}
 	}
 
@@ -617,7 +574,7 @@ export class FileGraphStatusBars extends Component {
 
 	constructor(
 		private readonly app: App,
-		private readonly graphService: FileGraphService,
+		private readonly workflowService: FileGraphWorkflowService,
 		private readonly storage: FileGraphStorage,
 		private readonly stateService: PluginStateService,
 	) {
@@ -724,7 +681,7 @@ export class FileGraphStatusBars extends Component {
 			const toolbar = new FileGraphStatusBar(
 				this.app,
 				graph.container,
-				this.graphService,
+				this.workflowService,
 				this.storage,
 				this.stateService,
 				this.actionState,

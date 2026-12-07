@@ -12,6 +12,7 @@ import {
 	DEFAULT_GRAPH_NAME,
 	areGraphRelationsEqual,
 	getGraphScope,
+	isDefaultGraphName,
 	type GraphScope,
 	type GraphSnapshot,
 	type GraphState,
@@ -33,6 +34,10 @@ export type GraphApplyResult =
 		rollbackFailures: GraphRollbackFailure[];
 		stateRecoveryError?: unknown;
 	};
+
+export type GraphSaveResult =
+	| { status: 'success' }
+	| { status: 'state-failure'; error: unknown };
 
 export type GraphChangeCheckResult =
 	| { status: 'unchanged'; name: string }
@@ -206,14 +211,59 @@ export class FileGraphWorkflowService {
 	}
 
 	/**
-	 * Save the complete working graph as a new custom graph.
+	 * Save the complete working graph as a custom graph and commit its binding.
+	 * The caller owns the exclusive operation lock.
 	 */
-	private async saveWorkingGraphAs(name: string): Promise<void> {
-		await this.storage.assertGraphNameAvailable(name);
+	async saveWorkingGraph(
+		name: string,
+		overwrite: boolean,
+	): Promise<GraphSaveResult> {
+		await this.validateSaveTarget(name, overwrite);
+
 		const snapshot = await this.graphService.captureGraph('all');
-		await this.storage.assertGraphNameAvailable(name);
+
+		await this.validateSaveTarget(name, overwrite);
 		await this.storage.saveGraph(name, snapshot);
-		await this.stateService.setGraphState(name, false);
+
+		try {
+			await this.stateService.setGraphState(name, false);
+		} catch (error) {
+			return { status: 'state-failure', error };
+		}
+
+		return { status: 'success' };
+	}
+
+	private async validateSaveTarget(
+		name: string,
+		overwrite: boolean,
+	): Promise<void> {
+		if (!this.storage.isValidGraphName(name)) {
+			throw new FilePilotError(
+				'FILE_GRAPH_NAME_INVALID',
+				`Invalid graph name: ${name}`,
+			);
+		}
+
+		if (!overwrite) {
+			await this.storage.assertGraphNameAvailable(name);
+			return;
+		}
+
+		if (isDefaultGraphName(name)) {
+			throw new FilePilotError('FILE_GRAPH_DEFAULT_PROTECTED');
+		}
+
+		// The active graph may have changed while the save dialog was open.
+		if (this.stateService.getActiveGraphName() !== name) {
+			throw new FilePilotError('FILE_GRAPH_ACTIVE_CHANGED');
+		}
+
+		const names = await this.storage.listGraphs();
+		if (!names.includes(name)) {
+			// The error message carries the graph name for localized feedback.
+			throw new FilePilotError('FILE_GRAPH_NOT_FOUND', name);
+		}
 	}
 
 	/**
@@ -251,7 +301,10 @@ export class FileGraphWorkflowService {
 				return { status: 'cancelled' };
 			}
 			if (decision.action === 'save-as') {
-				await this.saveWorkingGraphAs(decision.name);
+				const result = await this.saveWorkingGraph(decision.name, false);
+				if (result.status === 'state-failure') {
+					throw result.error;
+				}
 				shouldApply = false;
 			}
 		}

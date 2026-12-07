@@ -222,6 +222,10 @@ export function getGraphOperationErrorMessage(error: unknown): string {
 				return t('graphNameExists');
 			case 'FILE_GRAPH_DEFAULT_PROTECTED':
 				return t('graphDefaultProtected');
+			case 'FILE_GRAPH_ACTIVE_CHANGED':
+				return t('graphActiveNameChanged');
+			case 'FILE_GRAPH_NOT_FOUND':
+				return t('graphMissing', { name: error.message });
 			case 'FILE_GRAPH_SNAPSHOT_INVALID':
 				return t('graphSnapshotInvalid');
 			case 'FILE_GRAPH_RECORD_MISSING':

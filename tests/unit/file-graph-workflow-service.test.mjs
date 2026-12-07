@@ -503,6 +503,143 @@ test('initialization checks existing scoped relations and protects them before a
     assertState(f, null, false);
 });
 
+test('unified save-as captures all relations and commits the new binding only after saving', async t => {
+    const f = await fixture(t, DEFAULT, true);
+    assert.deepEqual(await f.state.runExclusive('save', () => f.service.saveWorkingGraph('Backup', false)), { status: 'success' });
+    assert.deepEqual(f.calls, [
+        ['assertGraphNameAvailable', 'Backup'], ['capture', 'all'],
+        ['assertGraphNameAvailable', 'Backup'], ['saveGraph', 'Backup', complete],
+        ['state', 'Backup', false],
+    ]);
+    assertState(f, 'Backup', false);
+    assert.equal(f.state.activeOperation, null);
+    assert.deepEqual(await f.storage.loadGraph('Backup'), complete);
+    assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+    assert.deepEqual(await f.storage.loadGraph('Custom'), complete);
+});
+
+test('unified overwrite replaces only the active custom snapshot and clears dirty state', async t => {
+    const f = await fixture(t, 'Custom', true);
+    const list = f.storage.listGraphs.bind(f.storage);
+    f.storage.listGraphs = async () => {
+        f.calls.push(['listGraphs']);
+        return list();
+    };
+    f.graph.captureGraph = async scope => {
+        f.calls.push(['capture', scope]);
+        assert.equal(f.state.activeOperation, 'save');
+        assertState(f, 'Custom', true);
+        return next;
+    };
+    assert.deepEqual(await f.state.runExclusive('save', () => f.service.saveWorkingGraph('Custom', true)), { status: 'success' });
+    assert.deepEqual(f.calls, [
+        ['listGraphs'], ['capture', 'all'], ['listGraphs'],
+        ['saveGraph', 'Custom', next], ['state', 'Custom', false],
+    ]);
+    assertState(f, 'Custom', false);
+    assert.equal(f.state.activeOperation, null);
+    assert.deepEqual(await f.storage.loadGraph('Custom'), next);
+    assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+});
+
+test('unified save rejects invalid, protected, duplicate, stale and missing targets before capture', async t => {
+    const f = await fixture(t, 'Custom', true);
+    const cases = [
+        ['bad/name', false, 'FILE_GRAPH_NAME_INVALID'],
+        ['bad/name', true, 'FILE_GRAPH_NAME_INVALID'],
+        ['file location', false, 'FILE_GRAPH_DEFAULT_PROTECTED'],
+        ['FILE LOCATION', true, 'FILE_GRAPH_DEFAULT_PROTECTED'],
+        ['custom', false, 'FILE_GRAPH_NAME_EXISTS'],
+        ['Other', true, 'FILE_GRAPH_ACTIVE_CHANGED'],
+    ];
+    for (const [name, overwrite, code] of cases) {
+        f.calls.length = 0;
+        await assert.rejects(f.service.saveWorkingGraph(name, overwrite), { code });
+        assert.ok(f.calls.every(([method]) => method === 'assertGraphNameAvailable'));
+        assertState(f, 'Custom', true);
+    }
+    await f.storage.deleteGraph('Custom');
+    f.calls.length = 0;
+    await assert.rejects(f.service.saveWorkingGraph('Custom', true), { code: 'FILE_GRAPH_NOT_FOUND', message: 'Custom' });
+    assert.deepEqual(f.calls, []);
+    assertState(f, 'Custom', true);
+    assert.deepEqual(await f.storage.listGraphs(), [DEFAULT]);
+});
+
+test('unified overwrite rechecks active binding and target existence after capture', async t => {
+    for (const change of ['binding', 'missing']) {
+        const f = await fixture(t, 'Custom', true);
+        f.graph.captureGraph = async scope => {
+            assert.equal(scope, 'all');
+            if (change === 'binding') await f.state.setGraphState(DEFAULT, true);
+            else await f.storage.deleteGraph('Custom');
+            return next;
+        };
+        await assert.rejects(f.service.saveWorkingGraph('Custom', true), {
+            code: change === 'binding' ? 'FILE_GRAPH_ACTIVE_CHANGED' : 'FILE_GRAPH_NOT_FOUND',
+        });
+        assert.ok(f.calls.every(([method]) => method !== 'saveGraph'));
+        if (change === 'binding') {
+            assertState(f, DEFAULT, true);
+            assert.deepEqual(await f.storage.loadGraph('Custom'), complete);
+        } else {
+            assertState(f, 'Custom', true);
+            await assert.rejects(f.storage.loadGraph('Custom'), { code: 'ENOENT' });
+        }
+    }
+});
+
+test('unified save-as rechecks availability after capture and leaves an intervening snapshot intact', async t => {
+    const f = await fixture(t, 'Custom', true);
+    f.graph.captureGraph = async scope => {
+        assert.equal(scope, 'all');
+        await f.storage.saveGraph('Backup', old);
+        return complete;
+    };
+    await assert.rejects(f.service.saveWorkingGraph('Backup', false), { code: 'FILE_GRAPH_NAME_EXISTS' });
+    assertState(f, 'Custom', true);
+    assert.deepEqual(await f.storage.loadGraph('Backup'), old);
+    assert.deepEqual(f.calls.filter(([method]) => method === 'saveGraph'), [['saveGraph', 'Backup', old]]);
+});
+
+test('unified save propagates capture and storage failures without committing state', async t => {
+    for (const overwrite of [false, true]) {
+        for (const phase of ['capture', 'storage']) {
+            const f = await fixture(t, 'Custom', true);
+            const error = new Error(phase + ' failed');
+            const target = overwrite ? 'Custom' : 'Backup';
+            if (phase === 'capture') f.graph.captureGraph = async () => { throw error; };
+            else f.storage.saveGraph = async () => { throw error; };
+            await assert.rejects(f.state.runExclusive('save', () => f.service.saveWorkingGraph(target, overwrite)), value => value === error);
+            assertState(f, 'Custom', true);
+            assert.equal(f.state.activeOperation, null);
+            assert.ok(f.calls.every(([method]) => method !== 'state'));
+            assert.deepEqual(await f.storage.loadGraph('Custom'), complete);
+            assert.deepEqual(await f.storage.listGraphs(), ['Custom', DEFAULT]);
+        }
+    }
+});
+
+test('unified save retains the new snapshot and original error when state persistence fails', async t => {
+    for (const overwrite of [false, true]) {
+        const f = await fixture(t, 'Custom', true);
+        const error = new Error('state failed');
+        const target = overwrite ? 'Custom' : 'Backup';
+        f.graph.captureGraph = async scope => {
+            assert.equal(scope, 'all');
+            return next;
+        };
+        f.adapter.saveData = async () => { throw error; };
+        const result = await f.state.runExclusive('save', () => f.service.saveWorkingGraph(target, overwrite));
+        assert.deepEqual(result, { status: 'state-failure', error });
+        assert.strictEqual(result.error, error);
+        assertState(f, 'Custom', true);
+        assert.equal(f.state.activeOperation, null);
+        assert.deepEqual(await f.storage.loadGraph(target), next);
+        assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+    }
+});
+
 test('save-as captures all relations, validates the name twice and activates the new custom graph', async t => {
     const f = await fixture(t, DEFAULT, true);
     assert.deepEqual(await f.service.prepareLocationGraphSync(async () => ({ action: 'save-as', name: 'Backup' })),
@@ -527,7 +664,7 @@ test('save-as refuses invalid, reserved and existing names before capture', asyn
     ]) {
         f.calls.length = 0;
         await assert.rejects(f.service.prepareLocationGraphSync(async () => ({ action: 'save-as', name })), { code });
-        assert.deepEqual(f.calls, [['assertGraphNameAvailable', name]]);
+        assert.deepEqual(f.calls, code === 'FILE_GRAPH_NAME_INVALID' ? [] : [['assertGraphNameAvailable', name]]);
         assertState(f, DEFAULT, true);
     }
 });

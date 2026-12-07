@@ -18,6 +18,7 @@ const jiti = createJiti(import.meta.url, {
 });
 const { FileGraphStatusBars } = await jiti.import('../../src/ui/file-graph-status-bar.ts');
 const { FileGraphStorage } = await jiti.import('../../src/data/file-graph-storage.ts');
+const { FileGraphWorkflowService } = await jiti.import('../../src/core/file-graph-workflow-service.ts');
 const { PluginStateService } = await jiti.import('../../src/data/plugin-state-service.ts');
 const { en } = await jiti.import('../../src/i18n/locales/en.ts');
 
@@ -120,7 +121,8 @@ async function setup(t, { names = [], activeName = null, graphDirty = false } = 
             return structuredClone(snapshot);
         },
     };
-    const bars = new FileGraphStatusBars(app, graphService, storage, state);
+    const workflow = new FileGraphWorkflowService(graphService, storage, state);
+    const bars = new FileGraphStatusBars(app, workflow, storage, state);
     bars.onload();
     t.after(() => bars.unload());
     Notice.messages.length = 0;
