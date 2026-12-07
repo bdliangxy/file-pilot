@@ -640,7 +640,7 @@ test('unified save retains the new snapshot and original error when state persis
     }
 });
 
-// Test the private preparation boundary until the public transition workflows are connected.
+// Test the private preparation boundary independently of the public transition workflows.
 function prepareTransition(f, kind, resolveChanges) {
     const operation = kind === 'switch' ? 'switch' : 'create';
     return f.state.runExclusive(operation, () =>
@@ -890,6 +890,401 @@ test('transition preparation stops after save-state failure while retaining the 
         assert.deepEqual(await f.storage.loadGraph(name), next);
         assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
     }
+});
+
+// Exercise the public switch workflow with the real storage, state and application services.
+function switchGraph(f, name, resolveChanges) {
+    return f.state.runExclusive('switch', () => f.service.switchGraph(name, resolveChanges));
+}
+
+test('switching to the active graph is a no-op even when dirty or requested with different casing', async t => {
+    for (const [sourceName, requestedName, targetName] of [
+        ['Custom', 'custom', 'custom'],
+        ['FILE LOCATION', 'file location', DEFAULT],
+    ]) {
+        for (const dirty of [false, true]) {
+            const f = await applicationFixture(t, sourceName, dirty);
+            assert.deepEqual(await switchGraph(f, requestedName, async () => assert.fail('No decision expected')), {
+                sourceName, targetName, finalState: { activeGraphName: sourceName, graphDirty: dirty },
+                status: 'unchanged',
+            });
+            assert.deepEqual(f.calls, []);
+            assertState(f, sourceName, dirty);
+            assert.equal(f.state.activeOperation, null);
+        }
+    }
+});
+
+test('switch validates missing, corrupt and invalid targets before asking to save the source', async t => {
+    const f = await applicationFixture(t, DEFAULT, true);
+    await writeFile(join(f.directory, 'Broken.json'), '{bad json');
+    for (const [targetName, code] of [
+        ['Missing', 'ENOENT'], ['Broken', 'FILE_GRAPH_SNAPSHOT_INVALID'],
+        ['../invalid', 'FILE_GRAPH_NAME_INVALID'],
+    ]) {
+        f.calls.length = 0;
+        const result = await switchGraph(f, targetName, async () => assert.fail('Invalid target must not request a decision'));
+        assert.equal(result.status, 'failure');
+        assert.equal(result.stage, 'load-target');
+        assert.equal(result.error.code, code);
+        assert.equal(result.sourceName, DEFAULT);
+        assert.equal(result.targetName, targetName);
+        assert.deepEqual(result.finalState, { activeGraphName: DEFAULT, graphDirty: true });
+        assert.deepEqual(f.calls, [['loadGraph', targetName]]);
+        assertState(f, DEFAULT, true);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
+test('cancelled switch stops before reloading or applying the target', async t => {
+    const f = await applicationFixture(t, 'Custom', true);
+    for (const resolver of [undefined, async context => {
+        assert.equal(context.kind, 'switch');
+        assert.equal(context.activeName, 'Custom');
+        assert.equal(f.state.activeOperation, 'switch');
+        return { action: 'cancel' };
+    }]) {
+        f.calls.length = 0;
+        assert.deepEqual(await switchGraph(f, DEFAULT, resolver), {
+            sourceName: 'Custom', targetName: DEFAULT,
+            finalState: { activeGraphName: 'Custom', graphDirty: true }, status: 'cancelled',
+        });
+        assert.deepEqual(f.calls, [['loadGraph', DEFAULT]]);
+        assertState(f, 'Custom', true);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
+test('switch forwards source protection failures without reloading or applying the target', async t => {
+    for (const stage of ['check', 'decision', 'save', 'save-state']) {
+        const f = await applicationFixture(t, 'Custom', stage !== 'check');
+        const error = new Error(stage + ' failed');
+        let resolver = async () => ({ action: 'overwrite' });
+        if (stage === 'check') {
+            f.graph.captureGraph = async () => { throw error; };
+            resolver = async () => assert.fail('Failed check must not request a decision');
+        } else if (stage === 'decision') {
+            resolver = async () => { throw error; };
+        } else if (stage === 'save') {
+            f.storage.saveGraph = async () => { throw error; };
+        } else {
+            f.graph.captureGraph = async () => next;
+            f.adapter.saveData = async () => { throw error; };
+        }
+        const result = await switchGraph(f, DEFAULT, resolver);
+        assert.deepEqual(result, {
+            sourceName: 'Custom', targetName: DEFAULT,
+            finalState: { activeGraphName: 'Custom', graphDirty: stage !== 'check' },
+            status: 'failure', stage, error,
+        });
+        assert.strictEqual(result.error, error);
+        assert.equal(f.calls.filter(call => call[0] === 'loadGraph' && call[1] === DEFAULT).length, 1);
+        assert.equal(f.calls.some(call => ['resolve', 'plan', 'execute', 'rollback'].includes(call[0])), false);
+        assertState(f, 'Custom', stage !== 'check');
+        assert.equal(f.state.activeOperation, null);
+        if (stage === 'save-state') assert.deepEqual(await f.storage.loadGraph('Custom'), next);
+    }
+});
+
+test('switch applies custom and canonical default targets with independent resolution and full Vault coverage', async t => {
+    for (const [sourceName, requestedName, targetName, scope, snapshot] of [
+        [DEFAULT, 'Custom', 'Custom', 'all', next],
+        ['Custom', 'FILE LOCATION', DEFAULT, 'location', old],
+    ]) {
+        const f = await applicationFixture(t, sourceName, false);
+        if (targetName === 'Custom') await f.storage.saveGraph(targetName, snapshot);
+        f.calls.length = 0;
+        const execute = f.graph.executeGraphUpdatePlan;
+        f.graph.executeGraphUpdatePlan = async plan => {
+            assert.equal(f.state.activeOperation, 'switch');
+            assertState(f, sourceName, true);
+            return execute(plan);
+        };
+        const result = await switchGraph(f, requestedName, async () => assert.fail('Clean graph needs no decision'));
+        assert.deepEqual(result, {
+            sourceName, targetName, finalState: { activeGraphName: targetName, graphDirty: false },
+            status: 'success', snapshot,
+            application: { status: 'success', resolution: f.resolution, updatedNoteCount: 1, unchangedNoteCount: 2 },
+        });
+        assert.strictEqual(result.application.resolution, f.resolution);
+        assert.deepEqual(f.calls, [
+            ['loadGraph', targetName], ['loadGraph', sourceName],
+            ['capture', sourceName === DEFAULT ? 'location' : 'all'],
+            ['loadGraph', targetName], ['resolve', snapshot, scope], ['plan', 'all'],
+            ['state', sourceName, true], ['execute'], ['state', targetName, false],
+        ]);
+        assertState(f, targetName, false);
+        assert.equal(f.state.activeOperation, null);
+        assert.deepEqual(await f.storage.loadGraph(targetName), snapshot);
+    }
+});
+
+test('switch from a clean unbound graph checks existing relations before applying the target', async t => {
+    const f = await applicationFixture(t, null, false);
+    const result = await switchGraph(f, DEFAULT, async context => {
+        assert.equal(context.activeName, null);
+        return { action: 'discard' };
+    });
+    assert.equal(result.status, 'success');
+    assert.equal(result.sourceName, null);
+    assert.deepEqual(result.finalState, { activeGraphName: DEFAULT, graphDirty: false });
+    assert.deepEqual(f.calls, [
+        ['loadGraph', DEFAULT], ['capture', 'all'], ['loadGraph', DEFAULT],
+        ['resolve', old, 'location'], ['plan', 'all'],
+        ['state', null, true], ['execute'], ['state', DEFAULT, false],
+    ]);
+    assertState(f, DEFAULT, false);
+    assert.equal(f.state.activeOperation, null);
+});
+
+test('switch reports partial recovery for missing, conflicting and wholly missing target nodes', async t => {
+    for (const kind of ['missing', 'conflicting', 'all-missing']) {
+        const f = await applicationFixture(t, DEFAULT, true);
+        const snapshot = {
+            ...next,
+            nodes: [...next.nodes, { path: kind === 'conflicting' ? 'Old-A.md' : 'Deleted.md',
+                ...(kind === 'conflicting' ? { fileId: 'a' } : {}) }],
+            relations: { 1: [0], 2: [0] },
+        };
+        await f.storage.saveGraph('Custom', snapshot);
+        f.calls.length = 0;
+        const resolution = f.resolution;
+        resolution.snapshotNodeCount = 3;
+        resolution.totalRelationCount = 2;
+        resolution.skippedRelations = [{ sourceIndex: 2, targetIndex: 0 }];
+        if (kind === 'missing') {
+            resolution.missingNodes = [2];
+        } else {
+            resolution.resolvedNodes.delete(1);
+            resolution.restorableRelations = [];
+            resolution.skippedRelations.unshift({ sourceIndex: 1, targetIndex: 0 });
+            if (kind === 'conflicting') {
+                resolution.conflictingNodes = [{ path: 'A.md', nodeIndices: [1, 2] }];
+            } else {
+                resolution.resolvedNodes.clear();
+                resolution.missingNodes = [0, 1, 2];
+                resolution.extraNotePaths = ['Project.md', 'A.md', 'Extra.md'];
+            }
+        }
+        const result = await switchGraph(f, 'Custom', async () => ({ action: 'discard' }));
+        assert.deepEqual(result, {
+            sourceName: DEFAULT, targetName: 'Custom',
+            finalState: { activeGraphName: 'Custom', graphDirty: true },
+            status: 'partial', snapshot,
+            application: { status: 'success', resolution, updatedNoteCount: 1, unchangedNoteCount: 2 },
+        });
+        assert.strictEqual(result.application.resolution, resolution);
+        assertState(f, 'Custom', true);
+        assert.equal(f.state.activeOperation, null);
+        assert.deepEqual(await f.storage.loadGraph('Custom'), snapshot);
+    }
+});
+
+test('switch still commits the target when the update plan is empty', async t => {
+    const f = await applicationFixture(t, 'Custom', false);
+    f.updatePlan.updates = [];
+    f.updatePlan.unchangedNoteCount = 3;
+    const result = await switchGraph(f, DEFAULT);
+    assert.equal(result.status, 'success');
+    assert.deepEqual(result.finalState, { activeGraphName: DEFAULT, graphDirty: false });
+    assert.equal(result.application.updatedNoteCount, 0);
+    assert.equal(result.application.unchangedNoteCount, 3);
+    assert.deepEqual(f.calls, [
+        ['loadGraph', DEFAULT], ['loadGraph', 'Custom'], ['capture', 'all'],
+        ['loadGraph', DEFAULT], ['resolve', old, 'location'], ['plan', 'all'],
+        ['execute'], ['state', DEFAULT, false],
+    ]);
+    assertState(f, DEFAULT, false);
+});
+
+test('switch reloads the target after the decision and applies the latest snapshot', async t => {
+    const f = await applicationFixture(t, DEFAULT, true);
+    const result = await switchGraph(f, 'Custom', async () => {
+        // Simulate an external replacement while the decision dialog is open.
+        await writeFile(join(f.directory, 'Custom.json'), JSON.stringify(next));
+        return { action: 'discard' };
+    });
+    assert.equal(result.status, 'success');
+    assert.deepEqual(result.snapshot, next);
+    assert.deepEqual(f.calls, [
+        ['loadGraph', 'Custom'], ['loadGraph', 'Custom'],
+        ['resolve', next, 'all'], ['plan', 'all'], ['execute'], ['state', 'Custom', false],
+    ]);
+    assertState(f, 'Custom', false);
+});
+
+test('switch preserves the saved source when the target disappears or becomes invalid before reload', async t => {
+    for (const code of ['ENOENT', 'FILE_GRAPH_SNAPSHOT_INVALID']) {
+        const f = await applicationFixture(t, 'Custom', true);
+        const result = await switchGraph(f, DEFAULT, async () => {
+            const path = join(f.directory, DEFAULT + '.json');
+            if (code === 'ENOENT') await rm(path);
+            else await writeFile(path, '{bad json');
+            return { action: 'save-as', name: 'Backup' };
+        });
+        assert.equal(result.status, 'failure');
+        assert.equal(result.stage, 'reload-target');
+        assert.equal(result.error.code, code);
+        assert.equal(result.sourceName, 'Custom');
+        assert.equal(result.targetName, DEFAULT);
+        assert.deepEqual(result.finalState, { activeGraphName: 'Backup', graphDirty: false });
+        assert.deepEqual(f.calls, [
+            ['loadGraph', DEFAULT], ['assertGraphNameAvailable', 'Backup'], ['capture', 'all'],
+            ['assertGraphNameAvailable', 'Backup'], ['saveGraph', 'Backup', complete],
+            ['state', 'Backup', false], ['loadGraph', DEFAULT],
+        ]);
+        assertState(f, 'Backup', false);
+        assert.deepEqual(await f.storage.loadGraph('Backup'), complete);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
+test('switch completes source saving under the same lock before applying the target', async t => {
+    for (const action of ['overwrite', 'save-as']) {
+        const f = await applicationFixture(t, 'Custom', true);
+        const savedName = action === 'overwrite' ? 'Custom' : 'Backup';
+        f.graph.captureGraph = async scope => {
+            f.calls.push(['capture', scope]);
+            assert.equal(f.state.activeOperation, 'switch');
+            return next;
+        };
+        const execute = f.graph.executeGraphUpdatePlan;
+        f.graph.executeGraphUpdatePlan = async plan => {
+            assert.equal(f.state.activeOperation, 'switch');
+            assertState(f, savedName, true);
+            return execute(plan);
+        };
+        const result = await switchGraph(f, DEFAULT, async context => {
+            assert.equal(f.state.activeOperation, 'switch');
+            assert.ok(context.allowedActions.includes(action));
+            await assert.rejects(f.state.runExclusive('sync', async () => assert.fail('Concurrent sync must not run')),
+                { code: 'PLUGIN_OPERATION_IN_PROGRESS' });
+            return action === 'overwrite' ? { action } : { action, name: savedName };
+        });
+        assert.equal(result.status, 'success');
+        assert.equal(result.sourceName, 'Custom');
+        assert.deepEqual(result.finalState, { activeGraphName: DEFAULT, graphDirty: false });
+        assert.deepEqual(f.calls, [
+            ['loadGraph', DEFAULT],
+            ...(action === 'save-as' ? [['assertGraphNameAvailable', savedName]] : []),
+            ['capture', 'all'],
+            ...(action === 'save-as' ? [['assertGraphNameAvailable', savedName]] : []),
+            ['saveGraph', savedName, next], ['state', savedName, false],
+            ['loadGraph', DEFAULT], ['resolve', old, 'location'], ['plan', 'all'],
+            ['state', savedName, true], ['execute'], ['state', DEFAULT, false],
+        ]);
+        assertState(f, DEFAULT, false);
+        assert.equal(f.state.activeOperation, null);
+        assert.deepEqual(await f.storage.loadGraph(savedName), next);
+    }
+});
+
+test('switch preserves application preparation errors and the actual target snapshot', async t => {
+    const f = await applicationFixture(t, 'Custom', false);
+    const error = new Error('plan failed');
+    f.graph.buildGraphUpdatePlan = async () => { throw error; };
+    const result = await switchGraph(f, DEFAULT);
+    assert.deepEqual(result, {
+        sourceName: 'Custom', targetName: DEFAULT,
+        finalState: { activeGraphName: 'Custom', graphDirty: false },
+        status: 'failure', stage: 'apply', snapshot: old,
+        application: { status: 'failure', stage: 'prepare', error, resolution: f.resolution, rollbackFailures: [] },
+    });
+    assert.strictEqual(result.application.error, error);
+    assert.equal(f.calls.some(call => ['execute', 'state', 'rollback'].includes(call[0])), false);
+    assertState(f, 'Custom', false);
+    assert.equal(f.state.activeOperation, null);
+});
+
+test('switch failure after source saving restores the saved binding without undoing the save', async t => {
+    for (const action of ['overwrite', 'save-as']) {
+        const f = await applicationFixture(t, 'Custom', true);
+        const savedName = action === 'overwrite' ? 'Custom' : 'Backup';
+        const error = new Error('write failed');
+        f.graph.captureGraph = async () => next;
+        f.graph.executeGraphUpdatePlan = async () => {
+            assertState(f, savedName, true);
+            assert.equal(f.state.activeOperation, 'switch');
+            f.calls.push(['execute']);
+            return { status: 'failure', failedNotePath: 'A.md', error, rollbackFailures: [] };
+        };
+        const result = await switchGraph(f, DEFAULT, async () =>
+            action === 'overwrite' ? { action } : { action, name: savedName });
+        assert.deepEqual(result, {
+            sourceName: 'Custom', targetName: DEFAULT,
+            finalState: { activeGraphName: savedName, graphDirty: false },
+            status: 'failure', stage: 'apply', snapshot: old,
+            application: { status: 'failure', stage: 'write', error, resolution: f.resolution,
+                failedNotePath: 'A.md', rollbackFailures: [] },
+        });
+        assert.strictEqual(result.application.error, error);
+        assertState(f, savedName, false);
+        assert.equal(f.calls.some(call => call[0] === 'rollback'), false);
+        assert.deepEqual(await f.storage.loadGraph(savedName), next);
+        assert.deepEqual(await f.storage.loadGraph(DEFAULT), old);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
+test('switch forwards incomplete write rollback and state recovery errors with the actual final state', async t => {
+    for (const recoveryFails of [false, true]) {
+        const f = await applicationFixture(t, 'Custom', false);
+        const error = new Error('write failed');
+        const rollbackFailures = [{ path: 'A.md', error: new Error('rollback failed') }];
+        const stateRecoveryError = new Error('recovery failed');
+        f.graph.executeGraphUpdatePlan = async () => ({
+            status: 'failure', failedNotePath: 'A.md', error, rollbackFailures,
+        });
+        const save = f.adapter.saveData;
+        f.adapter.saveData = async data => {
+            if (recoveryFails && data.graphData.activeGraphName === null) throw stateRecoveryError;
+            return save(data);
+        };
+        const result = await switchGraph(f, DEFAULT);
+        const finalName = recoveryFails ? 'Custom' : null;
+        assert.deepEqual(result, {
+            sourceName: 'Custom', targetName: DEFAULT,
+            finalState: { activeGraphName: finalName, graphDirty: true },
+            status: 'failure', stage: 'apply', snapshot: old,
+            application: { status: 'failure', stage: 'write', error, resolution: f.resolution,
+                failedNotePath: 'A.md', rollbackFailures, ...(recoveryFails ? { stateRecoveryError } : {}) },
+        });
+        assert.strictEqual(result.application.rollbackFailures, rollbackFailures);
+        if (recoveryFails) assert.strictEqual(result.application.stateRecoveryError, stateRecoveryError);
+        assertState(f, finalName, true);
+        assert.equal(f.calls.some(call => call[0] === 'rollback'), false);
+        assert.equal(f.state.activeOperation, null);
+    }
+});
+
+test('switch forwards final state commit failure after application rolls back the written notes', async t => {
+    const f = await applicationFixture(t, 'Custom', false);
+    const error = new Error('target state failed');
+    const save = f.adapter.saveData;
+    f.adapter.saveData = async data => {
+        if (data.graphData.activeGraphName === DEFAULT) throw error;
+        return save(data);
+    };
+    const rollback = f.graph.rollbackGraphUpdates;
+    f.graph.rollbackGraphUpdates = async updates => {
+        assert.equal(f.state.activeOperation, 'switch');
+        return rollback(updates);
+    };
+    const result = await switchGraph(f, DEFAULT);
+    assert.deepEqual(result, {
+        sourceName: 'Custom', targetName: DEFAULT,
+        finalState: { activeGraphName: 'Custom', graphDirty: false },
+        status: 'failure', stage: 'apply', snapshot: old,
+        application: { status: 'failure', stage: 'state', error, resolution: f.resolution, rollbackFailures: [] },
+    });
+    assert.strictEqual(result.application.error, error);
+    assert.deepEqual(f.calls, [
+        ['loadGraph', DEFAULT], ['loadGraph', 'Custom'], ['capture', 'all'], ['loadGraph', DEFAULT],
+        ['resolve', old, 'location'], ['plan', 'all'], ['state', 'Custom', true],
+        ['execute'], ['rollback'], ['state', 'Custom', false],
+    ]);
+    assertState(f, 'Custom', false);
+    assert.equal(f.state.activeOperation, null);
 });
 
 test('save-as captures all relations, validates the name twice and activates the new custom graph', async t => {

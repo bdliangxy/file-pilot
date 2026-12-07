@@ -82,6 +82,32 @@ export type GraphTransitionPreparation =
 		error: unknown;
 	};
 
+interface GraphSwitchContext {
+	sourceName: string | null;
+	targetName: string;
+	finalState: GraphState;
+}
+
+export type GraphSwitchResult = GraphSwitchContext & (
+	| { status: 'unchanged' | 'cancelled' }
+	| {
+		status: 'success' | 'partial';
+		snapshot: GraphSnapshot;
+		application: Extract<GraphApplyResult, { status: 'success' }>;
+	}
+	| {
+		status: 'failure';
+		stage: 'load-target' | 'reload-target' | 'check' | 'decision' | 'save' | 'save-state';
+		error: unknown;
+	}
+	| {
+		status: 'failure';
+		stage: 'apply';
+		snapshot: GraphSnapshot;
+		application: Extract<GraphApplyResult, { status: 'failure' }>;
+	}
+);
+
 export type LocationGraphSyncPreparation =
 	| { status: 'cancelled' }
 	| { status: 'ready'; shouldApply: boolean };
@@ -397,6 +423,103 @@ export class FileGraphWorkflowService {
 		} catch (error) {
 			return { status: 'failure', stage, error };
 		}
+	}
+
+	/**
+	 * Switch the working graph to a saved snapshot.
+	 * The caller owns the exclusive operation lock.
+	 */
+	async switchGraph(
+		requestedName: string,
+		resolveChanges?: GraphTransitionDecisionResolver,
+	): Promise<GraphSwitchResult> {
+		const sourceName = this.stateService.getActiveGraphName();
+		const targetName = isDefaultGraphName(requestedName)
+			? DEFAULT_GRAPH_NAME
+			: requestedName;
+
+		const getContext = (): GraphSwitchContext => ({
+			sourceName,
+			targetName,
+			finalState: this.stateService.getGraphState(),
+		});
+
+		if (
+			sourceName !== null &&
+			sourceName.toLowerCase() === targetName.toLowerCase()
+		) {
+			return {
+				...getContext(),
+				status: 'unchanged',
+			};
+		}
+
+		// Validate the target before requesting any save decision.
+		try {
+			await this.storage.loadGraph(targetName);
+		} catch (error) {
+			return {
+				...getContext(),
+				status: 'failure',
+				stage: 'load-target',
+				error,
+			};
+		}
+
+		const preparation = await this.prepareGraphTransition(
+			'switch',
+			resolveChanges,
+		);
+
+		if (preparation.status !== 'ready') {
+			return {
+				...getContext(),
+				...preparation,
+			};
+		}
+
+		// Load the target again after the source graph is protected.
+		let snapshot: GraphSnapshot;
+
+		try {
+			snapshot = await this.storage.loadGraph(targetName);
+		} catch (error) {
+			return {
+				...getContext(),
+				status: 'failure',
+				stage: 'reload-target',
+				error,
+			};
+		}
+
+		const application = await this.applyGraphSnapshot(
+			snapshot,
+			getGraphScope(targetName),
+			'all',
+			targetName,
+		);
+
+		if (application.status === 'failure') {
+			return {
+				...getContext(),
+				status: 'failure',
+				stage: 'apply',
+				snapshot,
+				application,
+			};
+		}
+
+		const { resolution } = application;
+		const partial =
+			resolution.missingNodes.length > 0 ||
+			resolution.conflictingNodes.length > 0;
+
+		return {
+			...getContext(),
+			status: partial ? 'partial' : 'success',
+			snapshot,
+			application,
+		};
 	}
 
 	/**
