@@ -1116,3 +1116,29 @@ body.file-pilot-hide-shadow-notes .workspace-leaf-content[data-type="file-explor
 .file-pilot-graph-action-feedback.is-error {
 	color: var(--text-error);
 }
+
+/* File graph progress modal */
+
+.file-pilot-graph-progress-modal .modal-close-button {
+	display: none;
+}
+
+.file-pilot-graph-progress-stage {
+	font-weight: var(--font-medium);
+	margin-bottom: 8px;
+}
+
+.file-pilot-graph-progress-bar {
+	width: 100%;
+	accent-color: var(--interactive-accent);
+}
+
+.file-pilot-graph-progress-bar[hidden] {
+	display: none;
+}
+
+.file-pilot-graph-progress-count,
+.file-pilot-graph-progress-warning {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}
