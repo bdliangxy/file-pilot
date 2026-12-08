@@ -211,6 +211,7 @@ export class FakeElement {
     empty() {
         for (const child of this.children) child.connected = false;
         this.children = [];
+        this.text = '';
         const active = this.ownerDocument.activeElement;
         if (active && !active.isConnected) {
             active.focused = false;
