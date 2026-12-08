@@ -220,6 +220,8 @@ export const en = {
 	graphProgressRollbackCount: 'Attempted to restore {completed} / {total} notes',
 	graphProgressNoWork: 'No notes to process in this stage.',
 	graphProgressWarning: 'Other operations are temporarily unavailable. Do not close Obsidian.',
+	graphInteractionBlockedTitle: 'Graph operation in progress',
+	graphInteractionBlockedDescription: 'This window is temporarily unavailable.',
 	graphSyncSaveAs: 'Save as a custom graph and sync',
 	graphSyncDiscard: 'Discard changes and sync',
 	graphSyncDiscardWarning: 'The system will overwrite the File Location graph.',

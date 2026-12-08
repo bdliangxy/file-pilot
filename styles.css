@@ -1142,3 +1142,40 @@ body.file-pilot-hide-shadow-notes .workspace-leaf-content[data-type="file-explor
 	color: var(--text-muted);
 	font-size: var(--font-ui-small);
 }
+
+/* File graph interaction guard */
+
+.file-pilot-graph-interaction-overlay {
+	position: fixed;
+	inset: 0;
+	z-index: 10000;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: var(--background-modifier-cover);
+	cursor: wait;
+}
+
+.file-pilot-graph-interaction-overlay[hidden] {
+	display: none;
+}
+
+.file-pilot-graph-interaction-message {
+	background: var(--background-primary);
+	color: var(--text-normal);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-l);
+	padding: 24px;
+	text-align: center;
+	box-shadow: var(--shadow-l);
+}
+
+.file-pilot-graph-interaction-title {
+	font-weight: var(--font-medium);
+	margin-bottom: 8px;
+}
+
+.file-pilot-graph-interaction-description {
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+}

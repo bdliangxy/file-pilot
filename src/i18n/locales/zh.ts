@@ -218,6 +218,8 @@ export const zh = {
 	graphProgressRollbackCount: '已尝试恢复 {completed} / {total} 篇笔记',
 	graphProgressNoWork: '当前阶段无需处理笔记。',
 	graphProgressWarning: '操作期间暂时无法进行其他操作，请勿关闭 Obsidian。',
+	graphInteractionBlockedTitle: '图谱操作进行中',
+	graphInteractionBlockedDescription: '暂时无法操作此窗口',
 	graphSyncSaveAs: '另存为自定义图谱并同步',
 	graphSyncDiscard: '放弃修改并同步',
 	graphSyncDiscardWarning: 'File Location图谱将被系统覆盖。',
