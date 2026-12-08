@@ -173,7 +173,6 @@ export const zh = {
 	graphNoSavedGraphs: '暂无已保存的图谱',
 	graphLoading: '正在读取图谱列表...',
 	graphProcessing: '正在处理...',
-	graphComingLater: '暂未实现',
 	graphDeleteConfirm:
 		'确定删除「{name}」吗？当前图谱关系不会受到影响。',
 	graphSaved: '图谱「{name}」已保存',

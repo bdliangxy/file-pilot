@@ -559,3 +559,80 @@ test('unchanged and partial results preserve report semantics and failure detail
     assert.strictEqual(f.main.doc.querySelector(panelSelector), report);
     clean(f);
 });
+
+function toolbarButton(w, label) {
+    const button = [...w.leaf.view.containerEl.querySelectorAll('.file-pilot-graph-toolbar-button')].find(el => el.textContent === label);
+    assert.ok(button, label);
+    return button;
+}
+async function toolbarMenu(w) {
+    const root = w.leaf.view.containerEl;
+    const menu = root.querySelector('.file-pilot-graph-menu');
+    if (menu.hidden) root.querySelector('.file-pilot-graph-selector').click();
+    await until(() => menu.querySelector('.file-pilot-graph-menu-row'));
+    return menu;
+}
+function menuName(menu, name) {
+    const button = [...menu.querySelectorAll('.file-pilot-graph-menu-name')].find(el => el.textContent === name || el.textContent === '\u2713 ' + name);
+    assert.ok(button, name);
+    return button;
+}
+
+test('toolbar switch in a popout executes coordinated workflow and refreshes menu permissions in both windows', async t => {
+    const f = await setup(t, { graphLeaves: true, names: ['Source', 'Target', 'File Location'],
+        switchGraph: async (target, decide, progress, state) => {
+            assert.equal(state.activeOperation, 'switch');
+            await state.setGraphState(target, false);
+            return success(target);
+        },
+    });
+    const mainMenu = await toolbarMenu(f.main);
+    const popoutMenu = await toolbarMenu(f.popout);
+    f.app.activeWindow = f.popout.win;
+    menuName(popoutMenu, 'Target').click();
+    await until(() => f.popout.doc.querySelector(panelSelector));
+    clean(f);
+    assert.deepEqual(f.calls, [['switch', 'Target']]);
+    assert.equal(f.main.doc.querySelector(panelSelector), null);
+    assert.equal(popoutMenu.hidden, true);
+    await until(() => [f.main, f.popout].every(w => w.doc.querySelector('.file-pilot-graph-selector').textContent === en.graphCurrentGraph.replace('{name}', 'Target')));
+    assert.equal(menuName(mainMenu, 'Target').disabled, true);
+    assert.equal(menuName(mainMenu, 'Target').parentElement.querySelector('[aria-label="' + en.graphDelete + '"]'), null);
+    assert.equal(menuName(mainMenu, 'Source').disabled, false);
+    assert.ok(menuName(mainMenu, 'Source').parentElement.querySelector('[aria-label="' + en.graphDelete + '"]'));
+    const refreshed = await toolbarMenu(f.popout);
+    assert.equal(menuName(refreshed, 'Target').disabled, true);
+    assert.equal(menuName(refreshed, 'File Location').disabled, false);
+});
+
+test('toolbar creation opens real mode picker and shares dialog exclusion with save', async t => {
+    const f = await setup(t, { graphLeaves: true, createGraph: async (mode, decide, progress, state) => {
+        assert.equal(state.activeOperation, 'create');
+        await state.setGraphState(null, true);
+        return { status: 'success', mode, sourceName: 'Source', finalState: state.getGraphState() };
+    } });
+    const menu = await toolbarMenu(f.popout);
+    toolbarButton(f.main, en.graphSave).click();
+    const save = f.current();
+    toolbarButton(f.popout, en.graphNew).click();
+    assert.equal(f.current(), save);
+    assert.equal(Notice.messages.at(-1), en.graphActionAlreadyOpen);
+    assert.equal(menu.hidden, true);
+    save.close();
+    f.app.activeWindow = f.popout.win;
+    toolbarButton(f.popout, en.graphNew).click();
+    const picker = f.current();
+    assert.equal(f.state.activeOperation, null);
+    toolbarButton(f.main, en.graphSave).click();
+    assert.equal(f.current(), picker);
+    assert.equal(Notice.messages.at(-1), en.graphActionAlreadyOpen);
+    choose(picker, 'inherit');
+    click(picker, en.graphNew);
+    await until(() => f.popout.doc.querySelector(panelSelector));
+    clean(f);
+    assert.deepEqual(f.calls, [['create', 'inherit']]);
+    assert.equal(f.main.doc.querySelector(panelSelector), null);
+    await until(() => [f.main, f.popout].every(w => w.doc.querySelector('.file-pilot-graph-selector').textContent === en.graphUnsaved));
+    const list = await toolbarMenu(f.popout);
+    assert.ok([...list.querySelectorAll('.file-pilot-graph-menu-name')].every(el => !el.disabled));
+});

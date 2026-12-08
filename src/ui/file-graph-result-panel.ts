@@ -10,7 +10,7 @@ import {
 	buildGraphResolutionReport,
 	type GraphReportRelation,
 } from '../utils/file-graph-report-utils';
-import { getGraphOperationErrorMessage } from '../utils/file-graph-utils';
+import { enableModalDragging, getGraphOperationErrorMessage } from '../utils/file-graph-utils';
 import { t } from '../i18n';
 
 type GraphResult = GraphSwitchResult | GraphCreateResult;
@@ -317,6 +317,7 @@ function buildReportText(title: string, sections: ReportSection[]): string {
 
 export class FileGraphResultPanel extends Component {
 	private panelEl: HTMLElement | null = null;
+	private dragController: AbortController | null = null;
 	private sections: ReportSection[] = [];
 	private reportTitle = '';
 
@@ -337,7 +338,7 @@ export class FileGraphResultPanel extends Component {
 		this.sections = buildReportSections(this.result);
 		this.panelEl = this.ownerDocument.body.createDiv({
 			cls: 'file-pilot-graph-result-panel',
-			attr: { role: 'region', 'aria-label': this.reportTitle },
+			attr: { role: 'region' },
 		});
 		this.render();
 	}
@@ -359,6 +360,7 @@ export class FileGraphResultPanel extends Component {
 			text: getStatusText(this.result),
 		});
 		status.addClass(`is-${this.result.status}`);
+		this.dragController = enableModalDragging(panel, header);
 
 		const content = panel.createDiv({ cls: 'file-pilot-graph-result-content' });
 
@@ -426,6 +428,8 @@ export class FileGraphResultPanel extends Component {
 	}
 
 	onunload(): void {
+		this.dragController?.abort();
+		this.dragController = null;
 		this.panelEl?.remove();
 		this.panelEl = null;
 		this.sections = [];

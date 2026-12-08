@@ -90,6 +90,14 @@ function setup(t, result, { locale = 'en', clipboard } = {}) {
     };
     HTMLElement.prototype.createDiv = function (options) { return this.createEl('div', options); };
     HTMLElement.prototype.addClass = function (name) { this.classList.add(name); };
+    HTMLElement.prototype.removeClass = function (name) { this.classList.remove(name); };
+    const captures = new WeakMap();
+    HTMLElement.prototype.setPointerCapture = function (id) {
+        if (!captures.has(this)) captures.set(this, new Set());
+        captures.get(this).add(id);
+    };
+    HTMLElement.prototype.hasPointerCapture = function (id) { return captures.get(this)?.has(id) ?? false; };
+    HTMLElement.prototype.releasePointerCapture = function (id) { captures.get(this)?.delete(id); };
     const copied = [];
     if (clipboard !== null) {
         Object.defineProperty(navigator, 'clipboard', {
@@ -434,7 +442,9 @@ test('close delegates to the parent, unload removes listeners and pending clipbo
 test('panel is non-modal, allows workspace input and removes itself on parent unload', t => {
     const f = setup(t, complete());
     assert.equal(f.root().getAttribute('role'), 'region');
-    assert.equal(f.root().getAttribute('aria-label'), en.graphResultSwitchTitle);
+    assert.equal(f.root().hasAttribute('aria-label'), false);
+    assert.equal(f.root().hasAttribute('title'), false);
+    assert.equal(f.get('title').textContent, en.graphResultSwitchTitle);
     assert.equal(f.root().hasAttribute('aria-modal'), false);
     assert.equal(f.document.querySelector('.modal, .modal-bg, .file-pilot-graph-interaction-overlay'), null);
     const editor = f.document.querySelector('textarea');
@@ -482,4 +492,82 @@ test('result panel CSS is local, fixed and scrollable with a lower layer than th
     assert.equal(style('.file-pilot-graph-result-block').whiteSpace, 'pre-wrap');
     assert.ok(Number(panel.zIndex) < Number(style('.file-pilot-graph-interaction-overlay').zIndex));
     assert.notEqual(style('#ordinary').position, 'fixed');
+});
+
+function dragEvent(f, el, type, x, y, id = 1, button = 0) {
+    const event = new f.dom.window.MouseEvent(type, { clientX: x, clientY: y, button, bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'pointerId', { value: id });
+    el.dispatchEvent(event);
+    return event;
+}
+function position(el) {
+    return ['--file-pilot-modal-x', '--file-pilot-modal-y'].map(name => el.style.getPropertyValue(name));
+}
+
+test('result header uses shared dragging with cumulative offsets, pointer filtering and cancellation', t => {
+    const f = setup(t, complete());
+    const panel = f.root();
+    const header = f.get('header');
+    assert.ok(panel.classList.contains('file-pilot-graph-modal'));
+    assert.ok(header.classList.contains('file-pilot-graph-modal-title'));
+    assert.ok(f.panel.dragController instanceof f.dom.window.AbortController);
+    dragEvent(f, f.get('content'), 'pointerdown', 10, 20);
+    dragEvent(f, f.get('content'), 'pointermove', 50, 60);
+    assert.deepEqual(position(panel), ['', '']);
+    dragEvent(f, header, 'pointerdown', 10, 20, 1, 2);
+    dragEvent(f, header, 'pointermove', 80, 80);
+    assert.deepEqual(position(panel), ['', '']);
+    assert.equal(dragEvent(f, header, 'pointerdown', 10, 20).defaultPrevented, true);
+    assert.equal(header.hasPointerCapture(1), true);
+    dragEvent(f, header, 'pointermove', 100, 100, 2);
+    assert.deepEqual(position(panel), ['', '']);
+    dragEvent(f, header, 'pointermove', 40, 60);
+    assert.deepEqual(position(panel), ['30px', '40px']);
+    dragEvent(f, header, 'pointerup', 40, 60);
+    dragEvent(f, header, 'pointermove', 80, 80);
+    assert.deepEqual(position(panel), ['30px', '40px']);
+    dragEvent(f, header, 'pointerdown', 40, 60);
+    dragEvent(f, header, 'pointermove', 35, 70);
+    assert.deepEqual(position(panel), ['25px', '50px']);
+    dragEvent(f, header, 'pointercancel', 35, 70);
+    dragEvent(f, header, 'pointermove', 90, 90);
+    assert.deepEqual(position(panel), ['25px', '50px']);
+    dragEvent(f, header, 'pointerdown', 35, 70);
+    dragEvent(f, header, 'lostpointercapture', 35, 70);
+    dragEvent(f, header, 'pointermove', 90, 90);
+    assert.deepEqual(position(panel), ['25px', '50px']);
+});
+
+test('closing a dragged report aborts listeners, releases capture and clears offsets in its own window', t => {
+    const f = setup(t, complete());
+    const other = setup(t, complete());
+    const panel = f.root();
+    const header = f.get('header');
+    const controller = f.panel.dragController;
+    assert.ok(controller instanceof f.dom.window.AbortController);
+    assert.ok(!(controller instanceof other.dom.window.AbortController));
+    dragEvent(f, header, 'pointerdown', 0, 0);
+    dragEvent(f, header, 'pointermove', 20, 30);
+    assert.deepEqual(position(panel), ['20px', '30px']);
+    assert.deepEqual(position(other.root()), ['', '']);
+    f.button(en.graphResultClose).click();
+    assert.equal(controller.signal.aborted, true);
+    assert.equal(header.hasPointerCapture(1), false);
+    assert.equal(f.panel.dragController, null);
+    assert.equal(panel.isConnected, false);
+    assert.deepEqual(position(panel), ['', '']);
+    assert.equal(panel.classList.contains('file-pilot-graph-modal'), false);
+    assert.equal(header.classList.contains('file-pilot-graph-modal-title'), false);
+    dragEvent(f, header, 'pointerdown', 0, 0);
+    dragEvent(f, header, 'pointermove', 100, 100);
+    assert.deepEqual(position(panel), ['', '']);
+    assert.ok(other.root());
+});
+
+test('shared drag CSS adds the same indicator without changing the non-modal layout', t => {
+    const css = readFileSync(new URL('../../styles.css', import.meta.url), 'utf8');
+    assert.match(css, /\.file-pilot-graph-modal\s*\{\s*translate:\s*var\(--file-pilot-modal-x, 0px\) var\(--file-pilot-modal-y, 0px\)/);
+    assert.match(css, /\.file-pilot-graph-modal-title\s*\{\s*cursor: move;\s*user-select: none;\s*touch-action: none;/);
+    assert.match(css, /\.file-pilot-graph-result-header\.file-pilot-graph-modal-title::before\s*\{\s*content: '';\s*width: 36px;\s*height: 4px;/);
+    assert.match(css, /\.file-pilot-graph-result-header\.file-pilot-graph-modal-title\s*\{\s*position: relative;\s*padding-top: 24px;/);
 });

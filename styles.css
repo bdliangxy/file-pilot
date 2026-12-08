@@ -742,13 +742,13 @@ body.file-pilot-hide-shadow-notes .workspace-leaf-content[data-type="file-explor
 	text-overflow: ellipsis;
 }
 
-/* Allow the graph relation modal to be repositioned. */
+/* Allow graph modals and floating panels to be repositioned. */
 .file-pilot-graph-modal {
 	translate:
 		var(--file-pilot-modal-x, 0px) var(--file-pilot-modal-y, 0px);
 }
 
-/* Use the modal title as the drag handle. */
+/* Use the designated title or header as the drag handle. */
 .file-pilot-graph-modal-title {
 	cursor: move;
 	user-select: none;
@@ -766,7 +766,8 @@ body.file-pilot-hide-shadow-notes .workspace-leaf-content[data-type="file-explor
 
 /* Shared visual indicator for modal dragging. */
 .file-pilot-graph-suggest-drag-handle::after,
-.file-pilot-graph-relation-modal .file-pilot-graph-modal-title::before {
+.file-pilot-graph-relation-modal .file-pilot-graph-modal-title::before,
+.file-pilot-graph-result-header.file-pilot-graph-modal-title::before {
 	content: '';
 	width: 36px;
 	height: 4px;
@@ -791,8 +792,9 @@ body.file-pilot-hide-shadow-notes .workspace-leaf-content[data-type="file-explor
 	flex-shrink: 0;
 }
 
-/* Position the drag indicator above the modal title. */
-.file-pilot-graph-relation-modal .file-pilot-graph-modal-title::before {
+/* Position the drag indicator above the title. */
+.file-pilot-graph-relation-modal .file-pilot-graph-modal-title::before,
+.file-pilot-graph-result-header.file-pilot-graph-modal-title::before {
 	position: absolute;
 	top: 8px;
 	left: 50%;
@@ -1207,6 +1209,11 @@ body.file-pilot-hide-shadow-notes .workspace-leaf-content[data-type="file-explor
 
 .file-pilot-graph-result-header {
 	border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.file-pilot-graph-result-header.file-pilot-graph-modal-title {
+	position: relative;
+	padding-top: 24px;
 }
 
 .file-pilot-graph-result-title {

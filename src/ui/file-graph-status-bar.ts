@@ -58,6 +58,8 @@ export class FileGraphStatusBar extends Component {
 		private readonly stateService: PluginStateService,
 		private readonly actionState: GraphActionState,
 		private readonly onGraphsChanged: () => void,
+		private readonly onSwitchRequested: (targetName: string) => Promise<void>,
+		private readonly onCreateRequested: () => Promise<void>,
 	) {
 		super();
 	}
@@ -138,9 +140,10 @@ export class FileGraphStatusBar extends Component {
 			t('graphNew'),
 		);
 
-		// Graph creation will be enabled in a later stage.
-		newButton.disabled = true;
-		newButton.title = t('graphComingLater');
+		this.registerDomEvent(newButton, 'click', () => {
+			this.closeMenu();
+			void this.onCreateRequested();
+		});
 	}
 
 	private createToolbarButton(
@@ -247,12 +250,9 @@ export class FileGraphStatusBar extends Component {
 				const activeName =
 					this.stateService.getActiveGraphName();
 
-				const defaultActive = activeName !== null && isDefaultGraphName(activeName);
-				this.activeName = defaultActive
-					? names.find(isDefaultGraphName) ?? null
-					: activeName !== null && names.includes(activeName)
-						? activeName
-						: null;
+				this.activeName = activeName === null
+					? null
+					: names.find(name => name.toLowerCase() === activeName.toLowerCase()) ?? null;
 
 				this.selector.setText(
 					this.activeName !== null
@@ -311,24 +311,29 @@ export class FileGraphStatusBar extends Component {
 		});
 
 		for (const name of names) {
+			const isActive = name === this.activeName;
 			const row = this.menuEl.createDiv({
 				cls: 'file-pilot-graph-menu-row',
 			});
 
-			if (name === this.activeName) {
+			if (isActive) {
 				row.addClass('is-active');
 			}
 
 			const nameButton = row.createEl('button', {
 				cls: 'file-pilot-graph-menu-name',
-				text: name === this.activeName
+				text: isActive
 					? `✓ ${name}`
 					: name,
 			});
 
-			// Graph switching will be enabled later.
-			nameButton.disabled = true;
-			nameButton.title = t('graphComingLater');
+			nameButton.disabled = isActive;
+			if (!isActive) {
+				nameButton.addEventListener('click', () => {
+					this.closeMenu();
+					void this.onSwitchRequested(name);
+				});
+			}
 
 			if (isDefaultGraphName(name)) {
 				const protectedEl = row.createSpan({
@@ -359,17 +364,19 @@ export class FileGraphStatusBar extends Component {
 				},
 			);
 
-			this.createMenuButton(
-				row,
-				'trash-2',
-				t('graphDelete'),
-				() => {
-					this.openAction({
-						kind: 'delete',
-						name,
-					});
-				},
-			);
+			if (!isActive) {
+				this.createMenuButton(
+					row,
+					'trash-2',
+					t('graphDelete'),
+					() => {
+						this.openAction({
+							kind: 'delete',
+							name,
+						});
+					},
+				);
+			}
 		}
 	}
 
@@ -1081,6 +1088,8 @@ export class FileGraphStatusBars extends Component {
 				this.stateService,
 				this.actionState,
 				() => this.refresh(),
+				name => this.requestSwitch(name, graph.ownerWindow),
+				() => this.requestCreate(graph.ownerWindow),
 			);
 
 			this.entries.set(leaf, {

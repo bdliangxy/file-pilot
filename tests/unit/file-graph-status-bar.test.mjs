@@ -300,17 +300,17 @@ test('delete refuses an active snapshot and rechecks the binding at confirmation
     const remove = storage.deleteGraph.bind(storage);
     let deletes = 0;
     storage.deleteGraph = async name => { deletes++; return remove(name); };
-    for (const [target, activeName] of [['Active', 'Active'], ['Other', 'Other']]) {
+    for (const [target, activeName] of [['Other', 'Other']]) {
         await menuAction(leaves[0], target, en.graphDelete);
         const modal = currentModal(app);
-        if (target === 'Other') await state.setGraphState(activeName, false);
+        await state.setGraphState(activeName, false);
         const feedback = byClass(modal.contentEl, 'file-pilot-graph-action-feedback');
         button(modal.contentEl, en.graphDelete).click();
         await until(() => feedback.classes.has('is-error'));
         assert.equal(log.mock.calls.at(-1).arguments[1].code, 'FILE_GRAPH_ACTIVE_DELETE_PROTECTED');
         assert.equal(deletes, 0);
         assert.equal(state.activeOperation, null);
-        assert.deepEqual(state.getGraphState(), { activeGraphName: activeName, graphDirty: target === 'Active' });
+        assert.deepEqual(state.getGraphState(), { activeGraphName: activeName, graphDirty: false });
         assert.deepEqual(await storage.listGraphs(), ['Active', 'Other']);
         modal.close();
     }
@@ -432,7 +432,7 @@ test('rejects graph action dialogs during data clearing', async t => {
         button(leaves[0].view.containerEl, en.graphSave).click();
         assert.equal(app.openModals.size, 0);
         assert.equal(Notice.messages.at(-1), en.clearInProgress);
-        await menuAction(leaves[1], 'Active', en.graphDelete);
+        await menuAction(leaves[1], 'Active', en.graphRename);
         assert.equal(app.openModals.size, 0);
         assert.equal(state.activeOperation, 'clear');
     });
@@ -648,4 +648,62 @@ test('default graph warning and menu protection use the reserved name regardless
     bars.refresh();
     await until(() => selector(leaves[0]).text === 'Current graph: Custom');
     assert.equal(Notice.messages.filter(message => message === en.graphDefaultWarning).length, 2);
+});
+
+// Menu permissions are derived from the stored name, including case-insensitive bindings.
+test('saved graph menu exposes only permitted actions and routes clicks to the owning window', async t => {
+    const { bars, leaves, state } = await setup(t, {
+        names: ['File Location', 'Active', 'Other'], activeName: 'Active',
+    });
+    const switchRequest = t.mock.method(bars, 'requestSwitch', async () => {});
+    const createRequest = t.mock.method(bars, 'requestCreate', async () => {});
+    const [first, second] = leaves;
+    for (const binding of ['active', 'FILE LOCATION', null]) {
+        await state.setGraphState(binding, true);
+        bars.refresh();
+        const expectedName = binding === 'active' ? 'Active' : binding === 'FILE LOCATION' ? 'File Location' : null;
+        await until(() => leaves.slice(0, 2).every(leaf => selector(leaf).text ===
+            (expectedName === null ? en.graphUnsaved : en.graphCurrentGraph.replace('{name}', expectedName))));
+        const list = await openMenu(first);
+        const rows = descendants(list, el => el.classes.has('file-pilot-graph-menu-row'));
+        for (const name of ['File Location', 'Active', 'Other']) {
+            const active = name === expectedName;
+            const row = rows.find(el => byClass(el, 'file-pilot-graph-menu-name').text === (active ? '\u2713 ' + name : name));
+            assert.ok(row, name);
+            const nameButton = byClass(row, 'file-pilot-graph-menu-name');
+            assert.equal(Boolean(nameButton.disabled), active);
+            assert.equal(row.classes.has('is-active'), active);
+            const actions = descendants(row, el => el.classes.has('file-pilot-graph-menu-action')).map(el => el.attributes['aria-label']);
+            assert.deepEqual(actions, name === 'File Location' ? [] : active ? [en.graphRename] : [en.graphRename, en.graphDelete]);
+            if (active) {
+                const before = switchRequest.mock.callCount();
+                nameButton.click();
+                assert.equal(switchRequest.mock.callCount(), before);
+            }
+        }
+        const target = expectedName === 'File Location' ? 'Other' : 'File Location';
+        const targetRow = rows.find(el => byClass(el, 'file-pilot-graph-menu-name').text === target);
+        byClass(targetRow, 'file-pilot-graph-menu-name').click();
+        assert.equal(list.hidden, true);
+        assert.deepEqual(switchRequest.mock.calls.at(-1).arguments, [target, first.view.containerEl.ownerDocument.defaultView]);
+    }
+    const list = await openMenu(second);
+    const newButton = button(second.view.containerEl, en.graphNew);
+    assert.equal(Boolean(newButton.disabled), false);
+    newButton.click();
+    assert.equal(list.hidden, true);
+    assert.deepEqual(createRequest.mock.calls[0].arguments, [second.view.containerEl.ownerDocument.defaultView]);
+    assert.equal(createRequest.mock.callCount(), 1);
+});
+
+test('recreated toolbar routes requests to its new document window', async t => {
+    const { bars, leaves, workspace } = await setup(t, { names: ['Other'] });
+    const request = t.mock.method(bars, 'requestCreate', async () => {});
+    const root = leaves[0].view.containerEl;
+    const newDoc = new FakeElement().ownerDocument;
+    root.ownerDocument = newDoc;
+    workspace.emit('layout-change');
+    await nextTurn();
+    button(root, en.graphNew).click();
+    assert.deepEqual(request.mock.calls[0].arguments, [newDoc.defaultView]);
 });

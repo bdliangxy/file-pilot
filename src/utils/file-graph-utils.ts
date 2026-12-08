@@ -44,13 +44,14 @@ export function collectPortalTreeRelations(
 }
 
 /**
- * Enable dragging for a modal using the specified handle.
+ * Enable dragging for a modal or floating panel using the specified handle.
  */
 export function enableModalDragging(
 	modalEl: HTMLElement,
 	handleEl: HTMLElement,
 ): AbortController {
-	const controller = new AbortController();
+	const Controller = handleEl.ownerDocument.defaultView?.AbortController ?? AbortController;
+	const controller = new Controller();
 	const { signal } = controller;
 
 	modalEl.addClass('file-pilot-graph-modal');

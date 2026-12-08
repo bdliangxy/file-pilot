@@ -175,7 +175,6 @@ export const en = {
 	graphNoSavedGraphs: 'No saved graphs',
 	graphLoading: 'Loading graphs...',
 	graphProcessing: 'Processing...',
-	graphComingLater: 'Not available yet',
 	graphDeleteConfirm:
 		'Delete "{name}"? Current graph relations will not be affected.',
 	graphSaved: 'Graph "{name}" saved',
