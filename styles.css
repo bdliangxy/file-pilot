@@ -1179,3 +1179,93 @@ body.file-pilot-hide-shadow-notes .workspace-leaf-content[data-type="file-explor
 	color: var(--text-muted);
 	font-size: var(--font-ui-small);
 }
+
+/* File graph result panel */
+
+.file-pilot-graph-result-panel {
+	position: fixed;
+	right: 16px;
+	bottom: 16px;
+	width: min(480px, calc(100vw - 32px));
+	max-height: calc(100vh - 48px);
+	box-sizing: border-box;
+	display: flex;
+	flex-direction: column;
+	background: var(--background-primary);
+	color: var(--text-normal);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-l);
+	box-shadow: var(--shadow-l);
+	z-index: 1000;
+}
+
+.file-pilot-graph-result-header,
+.file-pilot-graph-result-footer {
+	flex-shrink: 0;
+	padding: 12px 16px;
+}
+
+.file-pilot-graph-result-header {
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.file-pilot-graph-result-title {
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+}
+
+.file-pilot-graph-result-status {
+	margin-top: 6px;
+	font-weight: var(--font-medium);
+}
+
+.file-pilot-graph-result-status.is-success {
+	color: var(--text-success);
+}
+
+.file-pilot-graph-result-status.is-partial {
+	color: var(--text-warning);
+}
+
+.file-pilot-graph-result-status.is-failure {
+	color: var(--text-error);
+}
+
+.file-pilot-graph-result-content {
+	min-height: 0;
+	overflow-y: auto;
+	overflow-wrap: anywhere;
+	padding: 0 16px;
+	user-select: text;
+}
+
+.file-pilot-graph-result-section {
+	padding: 12px 0;
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.file-pilot-graph-result-section:last-child {
+	border-bottom: none;
+}
+
+.file-pilot-graph-result-section-title {
+	font-weight: var(--font-medium);
+}
+
+details.file-pilot-graph-result-section > summary {
+	cursor: pointer;
+}
+
+.file-pilot-graph-result-block {
+	white-space: pre-wrap;
+	margin-top: 6px;
+	font-size: var(--font-ui-small);
+}
+
+.file-pilot-graph-result-footer {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: 8px;
+	border-top: 1px solid var(--background-modifier-border);
+}
